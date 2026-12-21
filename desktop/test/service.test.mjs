@@ -20,6 +20,25 @@ test('log output removes API keys and bounds history',()=>{
  assert.equal(redact('user_abc-def'),'[REDACTED]');
 });
 
+test('property: log revisions reconstruct the full history across unchanged polls and evictions',()=>{
+ for(const batches of [[0,0,1,0],[299,0,1,0,1],[1,400,5,0]]){
+  const service=new Service({});
+  let cached, revision, appended=0;
+  for(const count of batches){
+   for(let index=0;index<count;index++)service.log({level:'info',message:`log ${appended++} user_private`});
+   const full=structuredClone(service.snapshot());
+   const incremental=structuredClone(service.snapshot(revision));
+   assert.equal(Object.hasOwn(incremental,'logs'),revision!==full.logRevision);
+   cached=incremental.logs??cached;
+   revision=incremental.logRevision;
+   assert.equal(revision,appended);
+   assert.deepEqual(cached,full.logs);
+   assert.deepEqual(cached.map(entry=>entry.message),Array.from({length:Math.min(appended,300)},(_,index)=>`log ${Math.max(0,appended-300)+index} [REDACTED]`));
+  }
+  for(const unknown of [null,-1,String(revision),revision+1])assert.deepEqual(service.snapshot(unknown).logs,cached);
+ }
+});
+
 
 test('connection test checks a generic model response through the proxy',async()=>{
  const service=new Service({store:{raw:()=>({model:'test-model'})}});
@@ -55,4 +74,47 @@ test('connection refused reports that the local proxy must be started',async t=>
  t.mock.method(globalThis,'fetch',async()=>{throw new TypeError('fetch failed',{cause:{code:'ECONNREFUSED'}})});
  const service=new Service({store:{raw:()=>({port:3050,apiKey:'user_test'})}});
  await assert.rejects(service.testConnection(),/本地代理未启动/);
+});
+
+test('property: non-JSON HTTP errors retain the local proxy status',async t=>{
+ let status, body;
+ t.mock.method(globalThis,'fetch',async()=>new Response(body,{status}));
+ const service=new Service({store:{raw:()=>({port:3050,apiKey:'user_test'})}});
+ for(status=400;status<600;status++) {
+  for(body of ['', 'service unavailable', '<html>unavailable</html>', '{']) {
+   await assert.rejects(service.testConnection(),{message:`HTTP ${status}`});
+  }
+ }
+});
+
+test('property: settings and callbacks wait for startup and preserve queue order',async()=>{
+ for(const startupSucceeds of [false,true]) {
+  for(const ports of [[3065],[3065,3066,3067],[3067,3066,3065]]) {
+   const ready=Promise.withResolvers();
+   const entered=Promise.withResolvers();
+   const events=[];
+   let persistedPort;
+   const service=new Service({store:{preview:patch=>patch,raw:()=>({port:persistedPort}),update:async patch=>{
+    persistedPort=patch.port;events.push(['save',persistedPort]);return patch;
+   }}});
+   service.start=async()=>{
+    entered.resolve();await ready.promise;events.push(['start']);
+    if(!startupSucceeds)throw new Error('startup failed');
+    service.manager={state:'running'};
+   };
+   service.checkPort=async()=>{};
+   service.restart=async config=>{events.push(['restart',config.port]);};
+   const starting=service.run('start');
+   const startupResult=startupSucceeds?starting:assert.rejects(starting,/startup failed/);
+   await entered.promise;
+   const settings=ports.map(port=>service.run('saveSettings',{port},config=>events.push(['saved',config.port])));
+   assert.deepEqual(events,[]);
+   ready.resolve();
+   await startupResult;
+   assert.deepEqual(await Promise.all(settings),ports.map(port=>({port})));
+   assert.deepEqual(events,[['start'],...ports.flatMap(port=>[
+    ...(startupSucceeds?[['restart',port]]:[]),['save',port],['saved',port],
+   ])]);
+  }
+ }
 });

@@ -92,3 +92,15 @@ main:has([data-view=models]:not([hidden])){user-select:none;-webkit-user-drag:no
 
 /* Keep rectangle hit-testing while hiding its visual overlay. */
 .model-marquee{display:none!important}
+
+.version-actions{display:flex;align-items:center;gap:10px;margin-top:16px}
+.version-actions svg{display:block}
+#update-dialog{width:min(560px,90vw);max-height:80vh;padding:0;border:1px solid #dce2eb;border-radius:16px;color:#182334;background:#fff;box-shadow:0 18px 60px #182b4340}
+#update-dialog::backdrop{background:#17233455}
+#update-dialog header,#update-dialog footer{display:flex;align-items:center;gap:12px;padding:16px 20px}
+#update-dialog header{border-bottom:1px solid #e9edf2;flex-wrap:wrap}
+#update-dialog h2{font-size:18px;margin:0}
+#update-current{font-size:13px;color:#667387}
+.update-content{padding:12px 20px;overflow:auto;max-height:48vh}
+#update-notes{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}
+#update-dialog footer{justify-content:flex-end;border-top:1px solid #e9edf2}

@@ -17,12 +17,18 @@ const port=await new Promise(resolve=>{const s=net.createServer();s.listen(0,'12
 await writeFile(path.join(data,'config.json'),JSON.stringify({port,apiKey:seed.apiKey,autoStart:false}));
 app=await electron.launch({
  ...(process.argv.includes('--packaged')?{executablePath:path.join(root,'dist/win-unpacked/CommandCode Proxy.exe'),args:[]}:{args:[root]}),
- env:Object.fromEntries(Object.entries({...process.env,CC_DESKTOP_TEST_DATA:data}).filter(([key])=>!['ELECTRON_RUN_AS_NODE','CC_SMOKE_API_KEY'].includes(key))),
+ env:Object.fromEntries(Object.entries({...process.env,...(live?{}:{CC_VERSION_REFRESH_MS:'0'}),CC_DESKTOP_TEST_DATA:data}).filter(([key])=>!['ELECTRON_RUN_AS_NODE','CC_SMOKE_API_KEY'].includes(key))),
 });
  const page=await app.firstWindow();
  const errors=[];
  page.on('pageerror',e=>errors.push(e.message));
  await page.locator('#hero-status').filter({hasText:'代理已停止'}).waitFor();
+ const initialLogs=await page.evaluate(async()=>{
+   const initial=await window.commandcode.state();
+   const unchanged=await window.commandcode.state(initial.logRevision);
+   return {full:Array.isArray(initial.logs),unchangedHasLogs:Object.hasOwn(unchanged,'logs')};
+ });
+ assert.deepEqual(initialLogs,{full:true,unchangedHasLogs:false});
  await app.evaluate(async({clipboard,ClipboardItem})=>{
    const items=await clipboard.read();
    globalThis.smokeClipboard=await Promise.all(items.filter(item=>item.types.length).map(async item=>new ClipboardItem(
@@ -34,7 +40,20 @@ app=await electron.launch({
  assert.ok(!(await page.locator('#notice').textContent()).includes('Error invoking'));
  await page.locator('#toggle').click();
  await page.locator('#hero-status').filter({hasText:'代理已启用'}).waitFor({timeout:15000});
- if(!live)await app.evaluate(installModelFixtures);
+ if(!live){
+   const occupied=net.createServer();
+   await new Promise(resolve=>occupied.listen(0,'127.0.0.1',resolve));
+   try {
+     await page.locator('[data-page=settings]').click();
+     await page.locator('#port').fill(String(occupied.address().port));
+     await page.locator('button[type=submit]').click();
+     await page.locator('#notice').filter({hasText:'已被占用'}).waitFor();
+     assert.equal(JSON.parse(await readFile(path.join(data,'config.json'),'utf8')).port,port);
+     assert.equal(await page.evaluate(()=>window.commandcode.health()),true);
+     await page.locator('#port').fill(String(port));
+   } finally {await new Promise(resolve=>occupied.close(resolve));}
+   await app.evaluate(installModelFixtures);
+ }
  await page.locator('[data-page=settings]').click();
  await page.locator('#model').fill('deepseek/deepseek-v4-flash');
  await page.locator('button[type=submit]').click();
@@ -50,7 +69,53 @@ app=await electron.launch({
  assert.equal(await page.locator('.intro,.footnote,#key-hint').count(),0);
  await page.locator('[data-page=diagnostics]').click();
  await page.locator('[data-action=health]').click();
- await page.locator('#notice').filter({hasText:'本地服务响应正常'}).waitFor();
+ await page.locator('#health-result').filter({hasText:'正常'}).waitFor();
+ assert.ok(!(await page.locator('#notice').textContent()).includes('本地服务响应正常'));
+ await page.locator('[data-page=overview]').click();
+ const checkUpdate=page.getByRole('button',{name:'检查更新',exact:true});
+ await checkUpdate.waitFor();
+ assert.match(await page.locator('#current-version').textContent(),/^当前版本 v\d+\.\d+\.\d+$/);
+ await page.getByRole('button',{name:'打开 GitHub 发布页'}).waitFor();
+ if(!live){
+   await app.evaluate(({ipcMain})=>{
+     ipcMain.removeHandler('check-update');
+     let checks=0;
+     ipcMain.handle('check-update',()=>{
+       switch(checks++){
+         case 0:return new Promise(resolve=>{globalThis.finishLateCheck=()=>resolve({version:'98.0.0',notes:'late'});});
+         case 1:return null;
+         case 2:return {version:'99.0.0',notes:'<b>测试发布说明</b>'};
+         default:throw new Error('无法连接 GitHub。请检查系统网络设置，或通过 GitHub 发布页手动查看。');
+       }
+     });
+   });
+   await checkUpdate.click();
+   await page.locator('#update-close').click();
+   await page.locator('[data-page=settings]').click();
+   await page.locator('#model').fill('fixture/after-close');
+   await page.locator('button[type=submit]').click();
+   await page.waitForFunction(async()=> (await window.commandcode.state()).config.model==='fixture/after-close',{},{timeout:10000});
+   await page.locator('[data-page=overview]').click();
+   const bottomNotice=await page.locator('#notice').textContent();
+   const updateDialog=page.getByRole('dialog');
+   await checkUpdate.click();
+   await updateDialog.getByText('当前已是最新正式版。').waitFor();
+   await app.evaluate(()=>globalThis.finishLateCheck());
+   await page.evaluate(()=>window.commandcode.state());
+   assert.equal(await page.locator('#update-status').textContent(),'当前已是最新正式版。');
+   await updateDialog.getByRole('button',{name:'关闭'}).click();
+   await checkUpdate.click();
+   await updateDialog.getByRole('heading',{name:'更新到 v99.0.0'}).waitFor();
+   await updateDialog.getByText('<b>测试发布说明</b>').waitFor();
+   await updateDialog.getByRole('button',{name:'立即更新'}).waitFor();
+   await page.keyboard.press('Escape');
+   await updateDialog.waitFor({state:'hidden'});
+   await checkUpdate.click();
+   await updateDialog.getByText('无法连接 GitHub',{exact:false}).waitFor();
+   assert.equal(await updateDialog.getByRole('button',{name:'立即更新'}).count(),0);
+   await updateDialog.getByRole('button',{name:'关闭'}).click();
+   assert.equal(await page.locator('#notice').textContent(),bottomNotice);
+ }
  await page.locator('[data-page=logs]').click();
  const logFilter=page.locator('#log-filter');
  const logMenu=page.locator('#log-filter-menu');
@@ -118,6 +183,23 @@ app=await electron.launch({
  assert.ok(!(await page.locator('#notice').textContent()).includes('已读取'));
  assert.ok(!(await page.locator('[data-view=logs]').textContent()).includes('显示级别'));
  const items=page.locator('#model-list .model-item');
+ if(!live)assert.equal(await items.count(),40);
+ const [first,second,third]=await Promise.all([0,1,2].map(index=>items.nth(index).boundingBox()));
+ const horizontalGap=second.x-(first.x+first.width),verticalGap=third.y-(first.y+first.height);
+ assert.ok(horizontalGap>0 && verticalGap>0,'Card gaps stay visually open');
+ for(const [x,y,index] of [
+   [first.x+first.width+horizontalGap/4,first.y+first.height/2,0],
+   [second.x-horizontalGap/4,second.y+second.height/2,1],
+   [first.x+first.width/2,third.y-verticalGap/4,2],
+ ]){
+   await page.mouse.click(x,y);
+   assert.equal(await items.nth(index).getAttribute('aria-selected'),'true');
+ }
+ assert.equal(await page.locator('.model-item[aria-selected=true]').count(),3);
+ await page.mouse.click(first.x+first.width/2,first.y+first.height+verticalGap/4);
+ assert.equal(await items.nth(0).getAttribute('aria-selected'),'false');
+ assert.equal(await page.locator('.model-item[aria-selected=true]').count(),2);
+ await page.locator('[data-view=models] h1').click();
  await items.nth(0).click();
  assert.equal(await page.locator('.model-item[aria-selected=true]').count(),1);
  await items.nth(2).click({modifiers:['Shift']});

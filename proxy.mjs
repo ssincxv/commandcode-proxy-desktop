@@ -24,13 +24,14 @@ function loadConfig() {
     logFile: '',
     logLevel: 'info',
     useProviderModels: true,
+    filterModelsByPlan: true,
+    excludeHiddenModels: true,
     modelRefreshIntervalMs: 5 * 60 * 1000,  // 5 minutes
+    planRefreshIntervalMs: 30 * 1000,       // 30 seconds
     zdr: false,
     cliMode: 'agent', // 信封 mode。服务端枚举（真机 400 报出来的）：agent|learning|custom-agent|custom-agent-create|title-gen|tool-desc|compact|vision
-    cliSessionMode: 'interactive', // lifecycle metadata 的 mode —— 注意这是另一个枚举：interactive | non-interactive
-    fingerprintSalt: '',
-    deviceProjectDir: '', // 伪造的项目目录（留空则用内置的 C:\Users\dev\projects\app） // 改这个值 = 让所有账号换一台设备（见设备指纹注释）
-    emptySystemPlaceholder: true, // 无 system prompt 时发空格占位，阻止 CC 上游注入 ~7.5K token 默认提示词（issue #17）
+    deviceProjectDir: '',
+    emptySystemPlaceholder: true, // 无 system prompt 时发非空占位（.），阻止 CC 上游注入 ~7.5K token 默认提示词（issue #17）
     upstreamProxy: '',            // 上游 HTTP 代理，如 http://127.0.0.1:7890（issue #18）
   };
 
@@ -45,17 +46,25 @@ function loadConfig() {
   }
 
   // 环境变量覆写
-  if (process.env.PORT) defaults.port = parseInt(process.env.PORT);
+  if (process.env.PORT) {
+    const p = Number.parseInt(process.env.PORT, 10);
+    if (Number.isFinite(p) && p > 0) defaults.port = p;
+  }
   if (process.env.HOST) defaults.host = process.env.HOST;
   if (process.env.CC_API_BASE) defaults.apiBase = process.env.CC_API_BASE;
+  defaults.apiBase = String(defaults.apiBase || 'https://api.commandcode.ai').trim().replace(/\/+$/, '') || 'https://api.commandcode.ai';
   if (process.env.PROJECT_SLUG) defaults.projectSlug = process.env.PROJECT_SLUG;
   if (process.env.LOG_FILE) defaults.logFile = process.env.LOG_FILE;
   if (process.env.CC_USE_PROVIDER_MODELS) defaults.useProviderModels = process.env.CC_USE_PROVIDER_MODELS !== 'false';
+  if (process.env.CC_FILTER_MODELS_BY_PLAN) defaults.filterModelsByPlan = process.env.CC_FILTER_MODELS_BY_PLAN !== 'false';
+  if (process.env.CC_EXCLUDE_HIDDEN_MODELS) defaults.excludeHiddenModels = process.env.CC_EXCLUDE_HIDDEN_MODELS !== 'false';
+  if (process.env.CC_PLAN_REFRESH_MS) {
+    const ms = Number.parseInt(process.env.CC_PLAN_REFRESH_MS, 10);
+    if (Number.isFinite(ms) && ms >= 0) defaults.planRefreshIntervalMs = ms;
+  }
   if (process.env.CMD_ZDR !== undefined) defaults.zdr = process.env.CMD_ZDR === '1';
-  if (process.env.CC_FINGERPRINT_SALT !== undefined) defaults.fingerprintSalt = process.env.CC_FINGERPRINT_SALT;
   if (process.env.CC_DEVICE_PROJECT_DIR) defaults.deviceProjectDir = process.env.CC_DEVICE_PROJECT_DIR;
   if (process.env.CC_CLI_MODE) defaults.cliMode = process.env.CC_CLI_MODE;
-  if (process.env.CC_CLI_SESSION_MODE) defaults.cliSessionMode = process.env.CC_CLI_SESSION_MODE;
   if (process.env.CC_EMPTY_SYSTEM_PLACEHOLDER) defaults.emptySystemPlaceholder = process.env.CC_EMPTY_SYSTEM_PLACEHOLDER !== 'false';
   if (process.env.CC_UPSTREAM_PROXY) defaults.upstreamProxy = process.env.CC_UPSTREAM_PROXY;
 
@@ -64,169 +73,117 @@ function loadConfig() {
 
 const CFG = loadConfig();
 
-// ── 设备指纹（形态与哈希逐字对齐官方 CLI 1.53.1） ──────
-// CPU 型号与核心数对应表（仅 Windows x64）
-const FINGERPRINT_CPUS = [
-  { model: '12th Gen Intel(R) Core(TM) i7-12650H', cores: 10 },   // TEMP-REVERT
-  { model: '12th Gen Intel(R) Core(TM) i5-12400F', cores: 6 },
-  { model: '12th Gen Intel(R) Core(TM) i9-12900K', cores: 16 },
-  { model: '13th Gen Intel(R) Core(TM) i7-13700K', cores: 16 },
-  { model: '13th Gen Intel(R) Core(TM) i5-13600K', cores: 14 },
-  { model: '13th Gen Intel(R) Core(TM) i9-13900K', cores: 24 },
-  { model: 'Intel(R) Core(TM) Ultra 7 155H', cores: 16 },
-  { model: 'Intel(R) Core(TM) Ultra 9 285H', cores: 16 },
-  { model: 'Intel(R) Core(TM) i9-14900K', cores: 24 },
-  { model: 'Intel(R) Core(TM) i7-14700K', cores: 20 },
-  { model: 'AMD Ryzen 7 7800X3D', cores: 8 },
-  { model: 'AMD Ryzen 9 7950X', cores: 16 },
-  { model: 'AMD Ryzen 5 7600', cores: 6 },
-  { model: 'AMD Ryzen 9 7900X', cores: 12 },
-  { model: 'AMD Ryzen 7 5800X3D', cores: 8 },
-];
-const FINGERPRINT_MEMS = [8, 16, 24, 32, 48, 64];
-const FINGERPRINT_TZS = [
-  'America/New_York', 'America/Chicago', 'America/Los_Angeles', 'America/Toronto',
-  'Europe/London', 'Europe/Berlin', 'Europe/Paris', 'Europe/Moscow',
-  'Asia/Shanghai', 'Asia/Tokyo', 'Asia/Singapore', 'Asia/Seoul', 'Asia/Hong_Kong',
-  'Australia/Sydney', 'Pacific/Auckland',
-];
-const FINGERPRINT_MAC_COUNT_RANGE = [2, 3, 4, 5]; // 随机 2~5 个 MAC
-
-// CLI 的根盐（buildMachineFingerprint 常量 sb）
-const FP_SALT = 'command-code:device-fingerprint:v1';
-// 设备档案：指纹 / config.environment / config.workingDir / x-project-slug / lifecycle.os 共用同一份，
-// 避免出现「指纹说 win32、环境说 linux」这类自相矛盾，也避免把宿主机真实信息（平台、Node 版本、cwd）交给上游。
 const DEVICE_PROFILE = {
   platform: 'win32',
-  arch: 'x64',
-  osRelease: '10.0.22631',
-  isContainer: false,
-  // 伪造的项目目录：与 x-project-slug 同源（真机里 slug = slugify(workingDir)）
   projectDir: CFG.deviceProjectDir || 'C:\\Users\\dev\\projects\\app',
 };
-const FP_OS_USERS = ['dev', 'user', 'admin', 'coder', 'engineer', 'work'];
-const FP_MAIL_DOMAINS = ['gmail.com', 'outlook.com', 'qq.com', '163.com'];
 
-// 伪造信号的派生源。加 CC_FINGERPRINT_SALT 可成批换身份 —— 真实账号的 key 动不了，这是逃生口。
-// 注意：哈希阶段用的是 CLI 的固定盐（FP_SALT），salt 只影响「伪造出哪台机器」。
-function fpDigest(apiKey, field) {
-  return crypto.createHash('sha256')
-    .update(`${CFG.fingerprintSalt || ''}\0${apiKey}\0${field}`)
-    .digest();
-}
-// 从候选池确定性地挑一项：打分取最大。以后往池里加候选只影响「新候选恰好胜出」的那部分 key，
-// 不会像取模那样因为池长度变化让所有 key 一起换设备。
-function fpPickIndex(apiKey, field, items, labelOf) {
-  let bestIdx = 0;
-  let bestScore = null;
-  for (let i = 0; i < items.length; i++) {
-    const score = fpDigest(apiKey, `${field}\0${labelOf(i)}`);
-    if (!bestScore || Buffer.compare(score, bestScore) > 0) { bestScore = score; bestIdx = i; }
+// ── CC CLI 版本：启动拉取 + 每 24 小时刷新（对齐 command-code@1.96.2） ──
+// 启动立即拉一次，之后按 CC_VERSION_REFRESH_MS（默认 24h）刷新；遇到上游 403
+// upgrade_required 时也会节流触发一次即时刷新。拉取失败、非法版本或（默认源下的）
+// 低于基线的旧镜像版本均保留当前值，不阻塞启动与请求。CC_VERSION 可固定版本。
+const CC_FALLBACK_VERSION = '1.96.2';
+const CC_VERSION_REFRESH_MS = (() => {
+  const ms = Number.parseInt(process.env.CC_VERSION_REFRESH_MS ?? '', 10);
+  return Number.isFinite(ms) && ms >= 0 ? ms : 24 * 60 * 60 * 1000; // 0 = 关闭启动拉取与定时刷新
+})();
+const CUSTOM_CC_VERSION_URL = (process.env.CC_VERSION_URL || '').trim();
+const CC_VERSION_URLS = CUSTOM_CC_VERSION_URL
+  ? [CUSTOM_CC_VERSION_URL]
+  : [
+      'https://registry.npmjs.org/command-code/latest',
+      'https://registry.npmmirror.com/command-code/latest',
+    ];
+const CC_VERSION_PIN = (process.env.CC_VERSION || '').trim() || null;
+const CC_VERSION_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+let CC_VERSION = CC_VERSION_PIN || CC_FALLBACK_VERSION;
+let versionRefreshInFlight = null;
+let lastUpgradeRefreshAt = 0;
+const UPGRADE_REFRESH_COOLDOWN_MS = 60 * 1000;
+
+function compareSemver(a, b) {
+  const ma = CC_VERSION_RE.exec(String(a || ''));
+  const mb = CC_VERSION_RE.exec(String(b || ''));
+  if (!ma || !mb) return 0;
+  for (let i = 1; i <= 3; i++) {
+    const diff = Number(ma[i]) - Number(mb[i]);
+    if (diff !== 0) return diff;
   }
-  return bestIdx;
-}
-// CLI 的 hashSignal：sha256(FP_SALT + "\0" + value.toLowerCase())，空值返回 undefined（JSON 里被丢掉）
-function fingerprintHash(value) {
-  const v = String(value ?? '').trim();
-  if (!v) return undefined;
-  return crypto.createHash('sha256').update(`${FP_SALT}\0${v.toLowerCase()}`).digest('hex');
+  if (!ma[4] && mb[4]) return 1;
+  if (ma[4] && !mb[4]) return -1;
+  return String(ma[4] || '').localeCompare(String(mb[4] || ''));
 }
 
-// 与 CLI 的唯一区别是「信号值」：CLI 读真实机器（注册表 / ioreg / machine-id、网卡 MAC、
-// os.userInfo、git config），这里按 apiKey 确定性地伪造一组逼真值。
-// 为什么必须由 apiKey 派生而不是随机：指纹代表「这个账号对应的那台设备」，重启、内存回收、
-// 多实例、月额度用尽停用数周后恢复，上游都应看到同一台设备；换指纹本身就是可疑信号。
-function generateFingerprint(apiKey) {
-  const cpuEntry = FINGERPRINT_CPUS[fpPickIndex(apiKey, 'cpu', FINGERPRINT_CPUS, i => `${FINGERPRINT_CPUS[i].model}|${FINGERPRINT_CPUS[i].cores}`)];
-  const memGiB = FINGERPRINT_MEMS[fpPickIndex(apiKey, 'mem', FINGERPRINT_MEMS, i => String(FINGERPRINT_MEMS[i]))];
-  const tz = FINGERPRINT_TZS[fpPickIndex(apiKey, 'timezone', FINGERPRINT_TZS, i => FINGERPRINT_TZS[i])];
-  const macCount = FINGERPRINT_MAC_COUNT_RANGE[fpPickIndex(apiKey, 'macCount', FINGERPRINT_MAC_COUNT_RANGE, i => String(FINGERPRINT_MAC_COUNT_RANGE[i]))];
-  const osUser = FP_OS_USERS[fpPickIndex(apiKey, 'osUser', FP_OS_USERS, i => FP_OS_USERS[i])];
-  const mailDomain = FP_MAIL_DOMAINS[fpPickIndex(apiKey, 'mailDomain', FP_MAIL_DOMAINS, i => FP_MAIL_DOMAINS[i])];
-  const hex = (field, bytes) => fpDigest(apiKey, field).subarray(0, bytes).toString('hex');
-  // Windows MachineGuid 形状：8-4-4-4-12
-  const mid = hex('machineId', 16);
-  const machineId = `${mid.slice(0, 8)}-${mid.slice(8, 12)}-${mid.slice(12, 16)}-${mid.slice(16, 20)}-${mid.slice(20, 32)}`;
-  const macs = [];
-  for (let i = 0; i < macCount; i++) {
-    const b = fpDigest(apiKey, `mac${i}`).subarray(0, 6);
-    macs.push([...b].map(x => x.toString(16).padStart(2, '0')).join(':'));
-  }
-  macs.sort(); // CLI 对 MAC 去重后排序
-  const hostname = `DESKTOP-${hex('hostname', 4).toUpperCase()}`;
-  const gitEmail = `${osUser}.${hex('gitEmail', 3)}@${mailDomain}`;
-
-  const machineIdHash = fingerprintHash(machineId);
-  const macHashes = macs.map(fingerprintHash).filter(Boolean);
-  const osUserHash = fingerprintHash(osUser);
-  const hostnameHash = fingerprintHash(hostname);
-  const gitEmailHash = fingerprintHash(gitEmail);
-
-  // CLI 的 thumbmark：主盐 + "\0machine\0" + join([machineId, macs.join(",")])
-  // （machineId 非空时不再拼 hostname/cpuModel）
-  const thumbSeed = [machineId.trim(), macs.join(','), machineId.trim() ? '' : hostname, machineId.trim() ? '' : cpuEntry.model].filter(Boolean);
-  const thumbmark = crypto.createHash('sha256').update(`${FP_SALT}\0machine\0${thumbSeed.join('|') || 'unknown'}`).digest('hex');
-
-  return {
-    thumbmark,
-    components: {
-      machineIdHash,
-      macHashes,
-      osUserHash,
-      hostnameHash,
-      gitEmailHash,
-      platform: DEVICE_PROFILE.platform,
-      arch: DEVICE_PROFILE.arch,
-      osRelease: DEVICE_PROFILE.osRelease,
-      cpuModel: cpuEntry.model,
-      cpuCount: cpuEntry.cores,
-      memGiB,
-      isContainer: DEVICE_PROFILE.isContainer,
-      timezone: tz,
-      runtime: 'cli',
-      collectorVersion: 1,
-    },
-  };
-}
-
-// 本代理**实际实现**的 wire 协议版本（对齐 command-code@1.53.1 源码）。
-// 真机发的永远是「形状 + 版本号」自洽的组合；如果版本号跟着 npm 走而形状没变，
-// 就变成「自称最新版、却说旧方言」—— 这比版本号过期更容易被行为分析挑出来。
-// 因此这里报的是协议版本，npm 上更新了只告警、不自动改。
-const CC_PROTOCOL_VERSION = '1.53.1';
-let CC_VERSION = CC_PROTOCOL_VERSION;
-const CC_VERSION_REFRESH_MS = 24 * 60 * 60 * 1000; // 24h — 检查一次是否发生漂移
-
-// ── 协议漂移检测（只告警，不改版本号） ─────────────
-// 上游 CLI 更新可能带来协议变化。这里只负责提醒「该重新读包对齐了」，
-// 绝不会把 x-command-code-version 改成一个我们并未实现的版本。
-async function checkProtocolDrift() {
-  try {
-    const url = 'https://registry.npmjs.org/command-code/latest';
-    const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-    if (!res.ok) throw new Error(`npm responded with ${res.status}`);
-    const pkg = await res.json();
-    const latest = typeof pkg?.version === 'string' ? pkg.version : null;
-    if (latest && latest !== CC_PROTOCOL_VERSION && process.env.CC_SUPPRESS_VERSION_DRIFT_WARNING !== '1') {
-      log('warn', 'CC CLI version drift: protocol may have changed, re-align from the npm package', {
-        implemented: CC_PROTOCOL_VERSION, latest,
+async function fetchLatestCCVersion() {
+  let lastError = null;
+  for (const url of CC_VERSION_URLS) {
+    try {
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(10000),
       });
-    } else if (latest) {
-      log('info', 'CC CLI version in sync', { version: latest });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const pkg = await res.json();
+      const latest = typeof pkg?.version === 'string' ? pkg.version.trim() : '';
+      if (!CC_VERSION_RE.test(latest)) {
+        throw new Error(`invalid version: ${JSON.stringify(pkg?.version)}`);
+      }
+      return { latest, url };
+    } catch (e) {
+      lastError = e;
     }
-  } catch (e) {
-    log('warn', 'CC version check failed', { error: e.message });
   }
+  throw lastError || new Error('no version endpoints configured');
 }
-checkProtocolDrift(); // 启动时立即检查
-setInterval(checkProtocolDrift, CC_VERSION_REFRESH_MS);
 
-// 请求体大小上限：默认 100MB，可用环境变量 CC_MAX_BODY_MB 覆盖（正整数，单位 MB）
+function refreshCCVersion() {
+  if (CC_VERSION_PIN || CC_VERSION_REFRESH_MS === 0) return Promise.resolve();
+  if (versionRefreshInFlight) return versionRefreshInFlight;
+  versionRefreshInFlight = fetchLatestCCVersion().then(({ latest, url }) => {
+    const previous = CC_VERSION;
+    if (!CUSTOM_CC_VERSION_URL && compareSemver(latest, previous) < 0) {
+      log('warn', 'Fetched CC CLI version is older than current, keeping current', {
+        fetched: latest, current: previous, source: url,
+      });
+      return;
+    }
+    CC_VERSION = latest;
+    if (latest !== previous) {
+      log('info', 'CC CLI version updated from npm', { version: latest, previous, source: url });
+    } else {
+      log('info', 'CC CLI version is current', { version: latest, source: url });
+    }
+  }).catch((e) => {
+    log('warn', 'CC version fetch failed, keeping current', {
+      version: CC_VERSION, error: e?.message || String(e),
+    });
+  }).finally(() => {
+    versionRefreshInFlight = null;
+  });
+  return versionRefreshInFlight;
+}
+
+function maybeRefreshVersionOnUpgradeRequired() {
+  if (CC_VERSION_PIN || CC_VERSION_REFRESH_MS === 0) return;
+  const now = Date.now();
+  if (now - lastUpgradeRefreshAt < UPGRADE_REFRESH_COOLDOWN_MS) return;
+  lastUpgradeRefreshAt = now;
+  refreshCCVersion();
+}
+
+// 请求体大小上限：默认 100MB，可用环境变量 CC_MAX_BODY_MB 覆盖（正整数，单位 MB）。
+// 默认值保持 100MB（573e260 为修 issue #7 设定）——不要下调，理由是有实际证据的：
+//   #7 的真实触发场景是多模态长会话，21 张 Base64 图片累积到约 10.11 MiB 的合法请求，
+//   下调到 4~8MB 会把这类请求整体挡在门外。#7 的「Connection error」症状由
+//   「超限返回 413 + 排空连接」这条路径解决，与阈值取值无关；但阈值决定了功能边界，
+//   所以默认值必须容纳真实的多模态上下文。
 // ⚠️ 内存特性（issue #20 实测）：请求体在转发到上游前会同时存在多份副本 ——
 //    chunks[] / Buffer.concat / utf8 字符串 / JSON.parse 对象树 / buildCcRequest 重建对象树 / JSON.stringify 序列化体。
 //    实测峰值 ≈ body 大小 × 5.1~7.4（7MB→+52MB，20MB→+116MB；而 413 拒绝路径只要 ×1.05）。
 //    故 100MB 上限意味着「单个请求」最坏可吃 ~550MB，且该上限是每请求的、不是全局的。
-//    公网/多用户部署请在反向代理层同时限制 body 大小与在途请求数（见 README「内存与部署」）。
+//    正因为阈值必须留足，#20 的第二半必须补齐：并发侧要有约束。
+//    进程内可用 CC_MAX_INFLIGHT，边缘侧用反向代理 limit_conn
+//    （见 README「内存与部署」）。
 const MAX_BODY_SIZE = (() => {
   const mb = Number.parseInt(process.env.CC_MAX_BODY_MB ?? '', 10);
   return Number.isFinite(mb) && mb > 0 ? mb * 1024 * 1024 : 100 * 1024 * 1024;
@@ -244,6 +201,35 @@ const NONSTREAM_IDLE_TIMEOUT_MS = (() => {
   const ms = Number.parseInt(process.env.CC_NONSTREAM_IDLE_MS ?? '', 10);
   return Number.isFinite(ms) && ms > 0 ? ms : 90000;   // 默认 90s — 非流式超时更宽容
 })();
+
+// ── 上游闪断透明重试（未吐字前 bounded retry）─────────
+// CC 上游在高峰期会中途掐断流，undici 抛 `TypeError: terminated`
+// （cause 多为 SocketError: other side closed）。若此刻尚未向下游写出任何字节，
+// 这个请求对下游而言从未开始过 —— 代理内部重试即可消化抖动，下游（CPA / 客户端）
+// 不必看到 502 再自行退避。
+// 只在「未吐字」时重试：一旦写过头或输出过事件，语义就已提交，重试会造成重复文本。
+// 默认 2 = 最多重试 2 次（共 3 次尝试）；CC_UPSTREAM_RETRY_MAX=0 可整体关闭。
+const UPSTREAM_RETRY_MAX = (() => {
+  const n = Number.parseInt(process.env.CC_UPSTREAM_RETRY_MAX ?? '', 10);
+  return Number.isFinite(n) && n >= 0 ? n : 2;
+})();
+const UPSTREAM_RETRY_BASE_MS = (() => {
+  const ms = Number.parseInt(process.env.CC_UPSTREAM_RETRY_BASE_MS ?? '', 10);
+  return Number.isFinite(ms) && ms > 0 ? ms : 400;   // 退避 = base × 尝试序号
+})();
+
+// 区分「传输层闪断」（可安全重试）与「语义错误」（不可重试）。
+// STREAM_IDLE_TIMEOUT 是刻意发给下游的「请减少上下文」信号，绝不重试。
+function isRetryableUpstreamError(e) {
+  if (!e) return false;
+  const blob = [e.message, e.code, e.cause?.message, e.cause?.code].filter(Boolean).join(' | ');
+  if (/STREAM_IDLE_TIMEOUT/.test(blob)) return false;
+  return /terminated|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|UND_ERR_SOCKET|socket hang up|other side closed|fetch failed/i.test(blob);
+}
+
+// 仅用于日志：rewinds = 实际重试次数，recovered = 重试后成功交付的次数
+const upstreamRetryStats = { rewinds: 0, recovered: 0 };
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // 客户端「僵死」保护：既不读也不断开时，该请求会连带上游连接一直挂着（背压修复后的残留）。
 // 实测残留在途成本约 5MB/连接 —— 有界、不泄漏、断开即回收，但连接数本身无上限。
@@ -275,7 +261,11 @@ let consecutiveTimeouts = 0;
 const TIMEOUT_REDUCE_CONTEXT_THRESHOLD = 3;
 
 // ── 日志 ─────────────────────────────────────────────
+const LOG_LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };
 function log(level, msg, data) {
+  const minLevel = LOG_LEVELS[String(CFG.logLevel || 'info').toLowerCase()] ?? 1;
+  const msgLevel = LOG_LEVELS[level] ?? 1;
+  if (msgLevel < minLevel) return;
   const line = `[${new Date().toISOString()}] [${level}] ${msg}${data ? ' ' + JSON.stringify(data) : ''}`;
   console.log(line);
   if (CFG.logFile) {
@@ -283,54 +273,83 @@ function log(level, msg, data) {
   }
 }
 
+if (CC_VERSION_PIN) {
+  log('info', 'CC CLI version pinned by CC_VERSION', { version: CC_VERSION });
+} else if (CC_VERSION_REFRESH_MS > 0) {
+  refreshCCVersion(); // 启动时立即拉取（异步，不阻塞监听）
+  const ccVersionTimer = setInterval(refreshCCVersion, CC_VERSION_REFRESH_MS);
+  ccVersionTimer.unref?.();
+}
+
 // 把上游错误体摘要成单行，便于日志排查。
 // 之前 CC API error 只记 status，不记 body —— 遇到 400 只能靠猜（问题来源见 hk_sji 排查）。
 // 截断到 500 字符，避免异常大的 body 刷爆日志；同时压掉换行，保证一条日志一行。
 function summarizeUpstreamError(text, limit = 500) {
   if (!text) return '';
-  const flat = String(text).replace(/\s+/g, ' ').trim();
-  return flat.length > limit ? flat.slice(0, limit) + '…(' + (flat.length - limit) + ' more)' : flat;
-}
-
-// ── 会话管理 ───────────────────────────────────────
-// 每个 API Key 独立一个 session，12h 过期 + 1h 随机抖动
-// 同一 Key 在同一周期内复用，到期自动换新
-const SESSION_DURATION_MS = 12 * 60 * 60 * 1000;    // 12h
-const SESSION_JITTER_MS  = 60 * 60 * 1000;           // 1h 抖动范围
-
-const sessionStore = new Map(); // apiKey → { sessionId, expiresAt }
-
-function ensureSession(apiKey) {
-  const now = Date.now();
-  const entry = sessionStore.get(apiKey);
-
-  if (entry && now < entry.expiresAt) {
-    return entry.sessionId;
-  }
-
-  // 过期或第一次：生成新 session
-  const jitter = Math.floor(Math.random() * SESSION_JITTER_MS);
-  const sessionId = randomUUID();
-  sessionStore.set(apiKey, { sessionId, expiresAt: now + SESSION_DURATION_MS + jitter });
-      log('info', 'Session created', { sessionId: sessionId.slice(0, 8), storeSize: sessionStore.size });
-  return sessionId;
-}
-
-// 定期清理过期 session 和 key 状态，防止 Map 无限增长
-setInterval(() => {
-  const now = Date.now();
-  let cleaned = 0;
-  for (const [key, entry] of sessionStore) {
-    if (now >= entry.expiresAt) {
-      sessionStore.delete(key);
-      keyStateStore.delete(key); // 同时清理该 key 的指纹状态
-      cleaned++;
+  const input = String(text);
+  let prefix, length;
+  if (input.length <= 16384 || !Number.isSafeInteger(limit) || limit < 0) {
+    const flat = input.replace(/\s+/g, ' ').trim();
+    return flat.length > limit ? flat.slice(0, limit) + '…(' + (flat.length - limit) + ' more)' : flat;
+  } else if (!/\s/.test(input)) {
+    prefix = input.slice(0, limit);
+    length = input.length;
+  } else if (!/\S/.test(input)) {
+    return '';
+  } else {
+    length = 0;
+    prefix = '';
+    let separator = false;
+    for (let index = 0; index < input.length; index++) {
+      const code = input.charCodeAt(index);
+      if (code === 32 || (code >= 9 && code <= 13) || (code > 127 && /\s/.test(input[index]))) {
+        separator = length !== 0;
+        continue;
+      }
+      if (separator) {
+        if (length < limit) prefix += ' ';
+        length++;
+        separator = false;
+      }
+      if (length < limit) prefix += input[index];
+      length++;
     }
   }
-  if (cleaned > 0) log('info', 'Session cleanup', { cleaned, remaining: sessionStore.size });
-}, 60 * 60 * 1000); // 每小时
+  return length > limit ? prefix + '…(' + (length - limit) + ' more)' : prefix;
+}
 
-function getSessionId(incomingHeaders, apiKey, promptCacheKey) {
+/**
+ * 按请求内容派生 UUID：apiKey + model + system + 首个非 user 消息之前的连续 user 文本。
+ * @param {string} apiKey 上游账号 key
+ * @param {CcRequestBody} ccBody buildCcRequest 的返回值
+ * @returns {string} UUID 字符串
+ */
+function deriveSessionId(apiKey, ccBody) {
+  const params = (ccBody && ccBody.params) || {};
+  // 逐块喂入，'\0'分隔
+  const h = crypto.createHash('sha1');
+  h.update(apiKey || '').update('\0');
+  h.update(params.model || '').update('\0');
+  if (Array.isArray(params.system)) {
+    for (const b of params.system || []) {
+      if (b && typeof b.text === 'string') h.update(b.text).update('\0');
+    }
+  }
+  for (const msg of params.messages || []) {
+    if (msg.role !== 'user') break; // assistant / tool 起始后的输入不参与派生
+    if (!Array.isArray(msg.content)) continue;
+    for (const p of msg.content) {
+      if (p.type === 'text' && typeof p.text === 'string') h.update(p.text).update('\0');
+    }
+  }
+  const bytes = h.digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function getSessionId(incomingHeaders, apiKey, promptCacheKey, ccBody) {
   // 优先从客户端传来的 session 类 header 获取
   const candidates = [
     incomingHeaders['x-session-id'],
@@ -341,127 +360,106 @@ function getSessionId(incomingHeaders, apiKey, promptCacheKey) {
   for (const id of candidates) {
     if (id && typeof id === 'string' && id.length >= 8) return id;
   }
-  // 按 API Key 分 session
-  return ensureSession(apiKey);
+  // 客户端未提供会话标识时按请求内容派生
+  return deriveSessionId(apiKey, ccBody);
 }
 
-// 每个请求独立 thread ID
-function newThreadId() { return randomUUID(); }
+// CC 线上信封的 threadId 只接受合法 UUID —— 对应 CLI 的 toWireThreadId：
+// uuid.safeParse 失败即返回 undefined，该键随之被 JSON.stringify 丢弃。
+// 非 UUID 的 session 值一律不发，避免上游看到真 CLI 永远不会产生的 threadId。
+function isWireUuid(v) {
+  return typeof v === 'string'
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+}
 
-// ── 每 Key 独立状态（fingerprint + 初始化节流） ──
-// 每个 API Key 拥有自己的设备指纹和初始化定时器
-const keyStateStore = new Map(); // apiKey → { fingerprint, nextInitAt }
+const KEY_STATE_IDLE_MS = 24 * 60 * 60 * 1000; // 24h 未活动即淘汰
+const keyStateStore = new Map();
 
 function getOrCreateKeyState(apiKey) {
   let state = keyStateStore.get(apiKey);
   if (!state) {
     state = {
-      fingerprint: generateFingerprint(apiKey),
-      nextInitAt: 0,
+      lastSeen: 0,
+      planCache: null,
+      planFetchPromise: null,
     };
     keyStateStore.set(apiKey, state);
-    log('info', 'Fingerprint generated for key', { keyPrefix: apiKey.slice(0, 8) });
   }
+  state.lastSeen = Date.now();
   return state;
 }
 
-// ── 初始化预请求（fingerprint + lifecycle，首次 + 每 8h+2h 抖动） ────
-const INIT_REFRESH_MS = 8 * 60 * 60 * 1000;    // 8h
-const INIT_JITTER_MS  = 2 * 60 * 60 * 1000;    // 2h 抖动
-
-async function ensureInitialized(apiKey, signal) {
-  const state = getOrCreateKeyState(apiKey);
-  const now = Date.now();
-  if (now < state.nextInitAt) return;
-
-  try {
-    // 并行发两个预请求
-    const headers = {
-      'Content-Type': 'application/json',
-      'x-cli-environment': 'production',
-      'Authorization': `Bearer ${apiKey}`,
-      'x-command-code-version': CC_VERSION,
-      ...(CFG.zdr ? { 'x-cmd-zdr': '1' } : {}),
-    };
-    const fingerprint = state.fingerprint || {};
-
-    await Promise.all([
-      upstreamFetch(`${CFG.apiBase}/alpha/fingerprint/record`, {
-        method: 'POST', headers, signal,
-        body: JSON.stringify(fingerprint),
-      }).then(r => {
-        if (!r.ok) log('warn', 'Fingerprint record failed', { status: r.status });
-        else log('info', 'Fingerprint recorded');
-      }).catch(e => {
-        if (e.name !== 'AbortError') log('warn', 'Fingerprint record error', { error: e.message });
-      }),
-
-      upstreamFetch(`${CFG.apiBase}/alpha/lifecycle-events`, {
-        method: 'POST', headers, signal,
-        body: JSON.stringify({
-          eventType: 'cli_session_exists',
-          metadata: {
-            sessionId: `sess_${crypto.randomBytes(8).toString('hex')}`,
-            cliVersion: CC_VERSION,
-            mode: CFG.cliSessionMode || 'interactive',
-            os: `${fingerprint.components.platform}-${fingerprint.components.arch}`,
-          },
-        }),
-      }).then(r => {
-        if (!r.ok) log('warn', 'Lifecycle event failed', { status: r.status });
-        else log('info', 'Lifecycle event sent');
-      }).catch(e => {
-        if (e.name !== 'AbortError') log('warn', 'Lifecycle event error', { error: e.message });
-      }),
-    ]);
-
-    // 成功：8h + 2h 随机抖动
-    const jitter = Math.floor(Math.random() * INIT_JITTER_MS);
-    state.nextInitAt = Date.now() + INIT_REFRESH_MS + jitter;
-    log('info', 'Fingerprint/lifecycle next refresh', { nextIn: `${(INIT_REFRESH_MS + jitter) / 3600000}h` });
-  } catch (e) {
-    if (e.name !== 'AbortError') log('warn', 'Fingerprint/lifecycle refresh error, will retry next request', { error: e.message });
-  }
+function buildCliHeaders(apiKey, extra = {}) {
+  return {
+    'User-Agent': 'cli',
+    'x-cli-environment': 'production',
+    'Authorization': `Bearer ${apiKey}`,
+    'x-command-code-version': CC_VERSION,
+    ...(CFG.zdr ? { 'x-cmd-zdr': '1' } : {}),
+    ...extra,
+  };
 }
+
+setInterval(() => {
+  const now = Date.now();
+  let evicted = 0;
+  for (const [key, state] of keyStateStore) {
+    if (now - state.lastSeen > KEY_STATE_IDLE_MS) { keyStateStore.delete(key); evicted++; }
+  }
+  if (evicted > 0) log('info', 'Key state evicted (idle)', { evicted, remaining: keyStateStore.size });
+}, 60 * 60 * 1000); // 每小时
 
 // ── 模型列表 ───────────────────────────────────────
 const MODELS = [
-  // Anthropic
-  { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
-  { id: 'claude-opus-4-8', name: 'Claude Opus 4.8' },
-  { id: 'claude-opus-4-7', name: 'Claude Opus 4.7' },
-  { id: 'claude-haiku-4-5-20251001', name: 'Claude Haiku 4.5' },
   // OpenAI
-  { id: 'gpt-5.5', name: 'GPT-5.5' },
-  { id: 'gpt-5.4', name: 'GPT-5.4' },
-  { id: 'gpt-5.4-mini', name: 'GPT-5.4 Mini' },
-  { id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex' },
+  { id: 'gpt-6-luna', name: 'GPT-6 Luna', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'gpt-5.6-luna', name: 'GPT-5.6 Luna', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'gpt-5.5', name: 'GPT-5.5', minimumPlan: 'individual-pro', category: 'premium' },
+  { id: 'gpt-5.4', name: 'GPT-5.4', minimumPlan: 'individual-pro', category: 'premium' },
+  { id: 'gpt-5.4-mini', name: 'GPT-5.4 Mini', minimumPlan: 'individual-pro', category: 'premium' },
+  { id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex', minimumPlan: 'individual-pro', category: 'premium' },
+  // Anthropic
+  { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', minimumPlan: 'individual-goat', category: 'opensource' },
+  { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', minimumPlan: 'individual-pro', category: 'premium' },
+  { id: 'claude-opus-4-8', name: 'Claude Opus 4.8', minimumPlan: 'individual-provider', category: 'premium' },
+  { id: 'claude-opus-4-7', name: 'Claude Opus 4.7', minimumPlan: 'individual-provider', category: 'premium' },
+  { id: 'claude-haiku-4-5-20251001', name: 'Claude Haiku 4.5', minimumPlan: 'individual-pro', category: 'premium' },
   // DeepSeek
-  { id: 'deepseek/deepseek-v4-pro', name: 'DeepSeek V4 Pro' },
-  { id: 'deepseek/deepseek-v4-flash', name: 'DeepSeek V4 Flash' },
+  { id: 'deepseek/deepseek-v4.1-flash-fast', name: 'DeepSeek V4.1 Flash Fast', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'deepseek/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'deepseek/deepseek-v4-pro', name: 'DeepSeek V4 Pro', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'deepseek/deepseek-v4-flash', name: 'DeepSeek V4 Flash', minimumPlan: 'individual-go', category: 'opensource' },
   // Kimi
-  { id: 'moonshotai/Kimi-K2.6', name: 'Kimi K2.6' },
-  { id: 'moonshotai/Kimi-K2.5', name: 'Kimi K2.5' },
+  { id: 'moonshotai/Kimi-K3.1-Pro', name: 'Kimi K3.1 Pro', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'moonshotai/Kimi-K2.7-Code', name: 'Kimi K2.7 Code', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'moonshotai/Kimi-K2.6', name: 'Kimi K2.6', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'moonshotai/Kimi-K2.5', name: 'Kimi K2.5', minimumPlan: 'individual-go', category: 'opensource' },
   // GLM
-  { id: 'zai-org/GLM-5.1', name: 'GLM 5.1' },
-  { id: 'zai-org/GLM-5', name: 'GLM 5' },
+  { id: 'zai-org/GLM-5.3', name: 'GLM 5.3', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'zai-org/GLM-5.1', name: 'GLM 5.1', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'zai-org/GLM-5', name: 'GLM 5', minimumPlan: 'individual-go', category: 'opensource' },
   // MiniMax
-  { id: 'MiniMaxAI/MiniMax-M3', name: 'MiniMax M3' },
-  { id: 'MiniMaxAI/MiniMax-M2.7', name: 'MiniMax M2.7' },
-  { id: 'MiniMaxAI/MiniMax-M2.5', name: 'MiniMax M2.5' },
+  { id: 'minimax/minimax-m4', name: 'MiniMax M4', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'MiniMaxAI/MiniMax-M3', name: 'MiniMax M3', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'MiniMaxAI/MiniMax-M2.7', name: 'MiniMax M2.7', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'MiniMaxAI/MiniMax-M2.5', name: 'MiniMax M2.5', minimumPlan: 'individual-go', category: 'opensource' },
   // Qwen
-  { id: 'Qwen/Qwen3.6-Max-Preview', name: 'Qwen 3.6 Max Preview' },
-  { id: 'Qwen/Qwen3.6-Plus', name: 'Qwen 3.6 Plus' },
-  { id: 'Qwen/Qwen3.7-Max', name: 'Qwen 3.7 Max' },
+  { id: 'Qwen/Qwen4-Max', name: 'Qwen 4 Max', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'Qwen/Qwen3.7-Max', name: 'Qwen 3.7 Max', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'Qwen/Qwen3.6-Max-Preview', name: 'Qwen 3.6 Max Preview', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'Qwen/Qwen3.6-Plus', name: 'Qwen 3.6 Plus', minimumPlan: 'individual-go', category: 'opensource' },
   // Step
-  { id: 'stepfun/Step-3.7-Flash', name: 'Step 3.7 Flash' },
-  { id: 'stepfun/Step-3.5-Flash', name: 'Step 3.5 Flash' },
+  { id: 'stepfun/Step-5-Preview', name: 'Step 5 Preview', minimumPlan: 'individual-go', category: 'opensource', hidden: true },
+  { id: 'stepfun/Step-3.7-Flash', name: 'Step 3.7 Flash', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'stepfun/Step-3.5-Flash', name: 'Step 3.5 Flash', minimumPlan: 'individual-go', category: 'opensource' },
   // Xiaomi
-  { id: 'xiaomi/mimo-v2.5-pro', name: 'MiMo V2.5 Pro' },
-  { id: 'xiaomi/mimo-v2.5', name: 'MiMo V2.5' },
-  // Gemini
-  { id: 'google/gemini-3.5-flash', name: 'Gemini 3.5 Flash' },
-  { id: 'google/gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite' },
+  { id: 'xiaomi/mimo-v2.6-pro', name: 'MiMo V2.6 Pro', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'xiaomi/mimo-v2.5-pro', name: 'MiMo V2.5 Pro', minimumPlan: 'individual-go', category: 'opensource', hidden: true },
+  { id: 'xiaomi/mimo-v2.5', name: 'MiMo V2.5', minimumPlan: 'individual-go', category: 'opensource', hidden: true },
+  // xAI & Gemini
+  { id: 'xai/grok-4.5', name: 'Grok 4.5', minimumPlan: 'individual-go', category: 'opensource' },
+  { id: 'google/gemini-3.8-flash', name: 'Gemini 3.8 Flash', minimumPlan: 'individual-goat', category: 'opensource' },
+  { id: 'google/gemini-3.5-flash', name: 'Gemini 3.5 Flash', minimumPlan: 'individual-pro', category: 'premium' },
 ];
 
 // ── 工具函数 ───────────────────────────────────────
@@ -476,12 +474,6 @@ function slugifyProjectPath(p) {
   return s || 'root';
 }
 
-function generateTraceparent() {
-  const traceId = crypto.randomBytes(16).toString('hex');
-  const parentId = crypto.randomBytes(8).toString('hex');
-  return `00-${traceId}-${parentId}-01`;
-}
-
 function nowUnix() {
   return Math.floor(Date.now() / 1000);
 }
@@ -493,8 +485,82 @@ function getDateStr() {
 
 // ── CC 请求体构建 ─────────────────────────────────
 
+/**
+ * params.system 的块形态（toWireSystem），非末块补 \n，可带缓存断点。
+ * @typedef {Object} CcSystemBlock
+ * @property {'text'} type
+ * @property {string} text
+ * @property {{ type: 'ephemeral' }} [cache_control]
+ */
+
+/**
+ * messages 里的内容块联合类型：text / image / reasoning / tool-call / tool-result。
+ * @typedef {Object} CcTextPart
+ * @property {'text'} type
+ * @property {string} text
+ * @property {{ type: 'ephemeral' }} [cache_control]
+ * @typedef {Object} CcImagePart
+ * @property {'image'} type
+ * @property {string} image        // data:<mime>;base64,...
+ * @property {string} [mimeType]
+ * @typedef {Object} CcReasoningPart
+ * @property {'reasoning'} type
+ * @property {string} text
+ * @typedef {Object} CcToolCallPart
+ * @property {'tool-call'} type
+ * @property {string} toolCallId
+ * @property {string} toolName
+ * @property {string|object} input
+ * @typedef {Object} CcToolResultPart
+ * @property {'tool-result'} type
+ * @property {string} toolCallId
+ * @property {string} toolName
+ * @property {{ type: 'text', value: string }} output
+ * @typedef {CcTextPart|CcImagePart|CcReasoningPart|CcToolCallPart|CcToolResultPart} CcContentPart
+ */
+
+/**
+ * wire 格式的单条消息（buildCcRequest 的 ccMessages 元素）。
+ * @typedef {Object} CcMessage
+ * @property {'user'|'assistant'|'tool'} role
+ * @property {CcContentPart[]} content
+ */
+
+/**
+ * 信封 params 块。
+ * @typedef {Object} CcRequestParams
+ * @property {string} model
+ * @property {CcMessage[]} messages
+ * @property {CcSystemBlock[]} [system]
+ * @property {number} max_tokens
+ * @property {true} stream            // CC API 总是 stream
+ * @property {number} [temperature]
+ * @property {string} [reasoning_effort]
+ * @property {{ name: string, description: string, input_schema: object }[]} tools
+ * @property {{ type: 'auto'|'none'|'any'|'tool', name?: string }} [tool_choice]
+ * @property {boolean} [parallel_tool_calls]
+ */
+
+/**
+ * /v1/generate 的 9 键信封（threadId 由 forwardToCC 重排时插入）。
+ * @typedef {Object} CcRequestBody
+ * @property {{ workingDir: string, date: string, environment: string, structure: string[],
+ *   isGitRepo: boolean, currentBranch: string, mainBranch: string, gitStatus: string,
+ *   recentCommits: string[] }} config
+ * @property {null} memory
+ * @property {null} taste
+ * @property {null} skills
+ * @property {'standard'} permissionMode
+ * @property {string} mode
+ * @property {CcRequestParams} params
+ */
+
+/**
+ * @returns {CcRequestBody}
+ */
 function buildCcRequest(openaiReq) {
-  const { model, messages, max_tokens, temperature, tools, stream, reasoning_effort, tool_choice, parallel_tool_calls, prompt_cache_key } = openaiReq;
+  const { model, messages: rawMessages, max_tokens, temperature, tools, stream, reasoning_effort, tool_choice, parallel_tool_calls, prompt_cache_key } = openaiReq || {};
+  const messages = Array.isArray(rawMessages) ? rawMessages : [];
 
   // 提取系统提示：OpenAI 的 system / developer 都映射为系统提示。
   // 形态对齐 CLI 的 toWireSystem —— **块数组**，非最后一块补 \n，cache_control 逐块保留。
@@ -519,9 +585,22 @@ function buildCcRequest(openaiReq) {
     }
   }
   for (let i = 0; i < systemBlocks.length - 1; i++) systemBlocks[i].text += '\n';
+  if (systemBlocks.length && !systemBlocks.some(b => /\S/.test(b.text))) {
+    // Anthropic 后端会拒绝纯空白 system 块（"text content blocks must contain non-whitespace text"）
+    if (CFG.emptySystemPlaceholder) {
+      systemBlocks.splice(0, systemBlocks.length, {
+        type: 'text',
+        text: '.',
+        ...(systemBlocks[0]?.cache_control ? { cache_control: systemBlocks[0].cache_control } : {}),
+      });
+    } else {
+      systemBlocks.length = 0;
+    }
+  }
   const chatMessages = messages.filter(m => m.role !== 'system' && m.role !== 'developer');
 
   // Build tool_call_id → tool_name reverse lookup
+  // 名字原样透传（理由见 toWireToolName 删除处的注释）。
   const toolNameMap = {};
   for (const msg of chatMessages) {
     if (msg.role === 'assistant' && msg.tool_calls) {
@@ -554,7 +633,7 @@ function buildCcRequest(openaiReq) {
         }).filter(Boolean);
         return { role: 'user', content: parts };
       }
-      return { role: 'user', content: [{ type: 'text', text: String(msg.content) }] };
+      return { role: 'user', content: [{ type: 'text', text: msg.content == null ? '' : String(msg.content) }] };
     }
     if (msg.role === 'assistant') {
       const parts = [];
@@ -588,6 +667,7 @@ function buildCcRequest(openaiReq) {
       return { role: 'assistant', content: parts };
     }
     if (msg.role === 'tool') {
+      // toolName 与上面 tool-call 里的一致（同一张 map），不重命名
       return {
         role: 'tool',
         content: [{
@@ -644,11 +724,11 @@ function buildCcRequest(openaiReq) {
   } else if (CFG.emptySystemPlaceholder) {
     // CC 上游在 params.system 缺省时会注入自身约 7.5K token 的默认提示词（进入
     // 默认上下文/前缀路径），既产生大量 cached tokens 又污染对话（模型会以为
-    // 自己在 CC 的可执行目录里，见 issue #17）。发一个空格占位即可绕过，
-    // 真机验证 prompt_tokens 从 7653 降到 85。
+    // 自己在 CC 的可执行目录里，见 issue #17）。发一个非空短占位（'.'）即可绕过，
+    // 既能把 prompt_tokens 压低，又不会触发 Anthropic 模型拒绝纯空白 system 块的 400 错误。
     // 默认开启；config.json 设 "emptySystemPlaceholder": false 或环境变量
     // CC_EMPTY_SYSTEM_PLACEHOLDER=false 可关闭（回到原生的缺省行为）。
-    body.params.system = [{ type: 'text', text: ' ' }];
+    body.params.system = [{ type: 'text', text: '.' }];
   }
   if (temperature !== undefined) {
     body.params.temperature = temperature;
@@ -657,16 +737,20 @@ function buildCcRequest(openaiReq) {
     body.params.reasoning_effort = reasoning_effort;
   }
   // CLI 总是下发 tools（没有工具时是空数组）—— 空数组与缺键在 wire 上可观测，这里对齐
-  // CLI 的 toWireTools：只有 name / description / input_schema，没有 type 字段
+  // CLI 的 toWireTools：只有 name / description / input_schema，没有 type 字段；
+  // 且**不做**任何名字重写（理由见下面「工具名重写整段删除」的注释）
   body.params.tools = (tools || []).map(t => ({
-      name: toWireToolName(t.function?.name || t.name || ''),
+      name: t.function?.name || t.name || '',
       description: t.function?.description || t.description || '',
       input_schema: t.function?.parameters || t.input_schema || { type: 'object', properties: {} },
     }));
   if (tool_choice !== undefined) {
-    // OpenAI 格式 → CC (Anthropic 风格) 格式
-    if (typeof tool_choice === 'string') {
-      const map = { 'auto': 'auto', 'none': 'none', 'required': 'any' };
+    if (tool_choice === 'none' || (typeof tool_choice === 'object' && tool_choice?.type === 'none')) {
+      // none 表示本轮禁用工具：CC 上游 tool_choice 枚举只有 auto / any / tool，
+      // 传 none 会被 CC 以 400 拒绝。语义上清空 tools 且不下发 tool_choice。
+      body.params.tools = [];
+    } else if (typeof tool_choice === 'string') {
+      const map = { 'auto': 'auto', 'required': 'any' };
       body.params.tool_choice = { type: map[tool_choice] || 'auto' };
     } else if (tool_choice.type === 'function') {
       // OpenAI object → Anthropic object
@@ -682,14 +766,31 @@ function buildCcRequest(openaiReq) {
   return body;
 }
 
-// CLI 发送前会重写部分工具名（resolveToolNameAlias / ow 表）
-const TOOL_NAME_ALIASES = {
-  bash_output: 'shell_output',
-  task_output: 'shell_output',
-  tool_search: 'search_tools',
-  read_multiple_files: 'read_file',
-};
-function toWireToolName(name) { return TOOL_NAME_ALIASES[name] || name; }
+// ── 工具名为什么一个都不重命名（已删掉的别名表的墓志铭） ──────────────
+// 上游 d063b47 曾引入一张 4 项别名表并作用于 params.tools[].name。查 CLI 源码后
+// （command-code@1.54.0 dist/cli.mjs）确认：**wire 协议里没有工具重命名这回事**。
+//
+// CLI 里确实存在两个改名的函数，但都不适用于反代：
+//
+//   toWireToolName(e){return e===rw?nw:e}      // rw="tool_search" → nw="search_tools"
+//     —— 只作用在 toWireMessages（tool-call 与 tool-result，两边同名），
+//        不作用在 toWireTools（声明原样下发）。它的存在前提是 CLI 自己退役过
+//        tool_search 这个名字：createRetiredToolSearchTool 给的 visible:()=>false，
+//        该工具从不进 params.tools，只有重放旧会话时历史里才会残留这个旧名。
+//
+//   resolveToolNameAlias(ow 表)                 // bash_output/task_output/read_multiple_files
+//     —— 被工具执行器调用：模型喊了退役名时本地按新名跑，回一句给模型看的
+//        "Repair note"，并按 defaults 补参（task_output 会补 wait:"exit"）。
+//        这是执行语义、不是 wire 变换。
+//
+// 反代没有这个前提：params.tools 由下游客户端给出，proxy 没有 catalog、没有退役名，
+// 请求里出现的每个名字对 proxy 来说都是当前名。若强行重命名，一旦客户端恰好声明了
+// 一个叫 tool_search 的工具，就会变成「声明 tool_search、消息 search_tools」——
+// 下游按自己声明的名字派发不到工具（issue #36 / #37 的根因）。
+//
+// 因此这里全程原样透传。若将来真要支持「重放真实 CLI 旧会话」，正确做法是**入站**
+// 归一化 + 显式开关，并连 defaults 一起补，与 resolveToolNameAlias 同语义；
+// 绝不要做成「上行改、下行不改」。
 
 // CLI 的 toWireToolOutput：只取文本块，用 '\n' 拼接
 function toWireToolOutputValue(content) {
@@ -706,13 +807,35 @@ function tryParseJSON(str) {
 
 // ── CC NDJSON → OpenAI SSE 转换 ────────────────────
 
+function extractToolCallArgs(event) {
+  const raw = event.input !== undefined ? event.input : event.args;
+  return typeof raw === 'string' ? raw : JSON.stringify(raw || {});
+}
+
+function readCapturedCacheWriteTokens(event) {
+  const n = event?.cacheWriteTokens;
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function applyCapturedCacheWriteTokens(usage, captured) {
+  if (!usage || captured === null || captured === undefined) return;
+  const existing = usage.inputTokenDetails?.cacheWriteTokens;
+  if (!existing) {
+    usage.inputTokenDetails = { ...(usage.inputTokenDetails || {}), cacheWriteTokens: captured };
+  }
+}
+
 function createSseTranslator(model, completionId, created) {
   // 是否见过终态 finish 事件。CLI 用同一个标志判定「流是不是被截断了」。
   let sawFinish = false;
+  let abortedByUpstream = false;
   let chunkIndex = 0;
   let sentRole = false;
   let finishReason = null;
+  // 只承载「上游连接失败族」的 finishReason（见 toOpenAIFinishReason 的说明）：
+  // 不认识的结束原因折成 stop 正常收尾，不再进这里。
   let usage = null;
+  let capturedCacheWriteTokens = null;
   let toolCallIndex = 0;
 
   return {
@@ -721,14 +844,14 @@ function createSseTranslator(model, completionId, created) {
     inputTokens: 0,
     outputTokens: 0,
     cachedInputTokens: 0,
+    get hasOutput() { return chunkIndex > 0; },
     /** 解析一行 NDJSON，返回 OpenAI chunk 数组 */
     parseLine(line) {
       const trimmed = line.trim();
       if (!trimmed || trimmed === '[DONE]' || trimmed.startsWith(':')) return null;
 
-      let event;
-      try { event = JSON.parse(trimmed); } catch { return null; }
-      if (!event.type) return null;
+      if (this.upstreamError) return null;
+      const event = parseUpstreamRecord(trimmed);
       this.lastCcEvent = event.type;
 
       const out = [];
@@ -765,7 +888,7 @@ function createSseTranslator(model, completionId, created) {
         case 'tool-call': {
           const id = event.toolCallId || `call_${Date.now()}_${toolCallIndex}`;
           const name = event.toolName || '';
-          const args = typeof event.input === 'string' ? event.input : JSON.stringify(event.input || {});
+          const args = extractToolCallArgs(event);
           const tcEntry = { index: toolCallIndex, id, type: 'function', function: { name, arguments: args } };
           const delta = chunkIndex === 0
             ? { role: 'assistant', content: null, tool_calls: [tcEntry] }
@@ -776,39 +899,22 @@ function createSseTranslator(model, completionId, created) {
           break;
         }
 
-        case 'finish-step': {
-          sawFinish = true;
-          if (event.finishReason) finishReason = mapFinishReason(event.finishReason);
-          if (event.usage) {
-            usage = event.usage;
-            this.inputTokens = event.usage.inputTokens ?? 0;
-            this.outputTokens = event.usage.outputTokens ?? 0;
-            this.cachedInputTokens = event.usage.cachedInputTokens ?? 0;
-          }
-          break;
-        }
-
+        case 'finish-step':
         case 'finish': {
           sawFinish = true;
-          const fr = toOpenAIFinishReason(finishReason || mapFinishReason(event.finishReason || 'stop'));
-          const u = event.totalUsage || usage || {};
-          normalizeUsage(u);
-          this.inputTokens = u.inputTokens ?? 0;
-          this.outputTokens = u.outputTokens ?? 0;
-          this.cachedInputTokens = u.cachedInputTokens ?? 0;
-          const openaiUsage = u ? {
-            prompt_tokens: u.inputTokens ?? 0,
-            completion_tokens: u.outputTokens ?? 0,
-            total_tokens: (u.inputTokens ?? 0) + (u.outputTokens ?? 0),
-            prompt_tokens_details: { cached_tokens: u.cachedInputTokens ?? 0 },
-          } : undefined;
-          out.push(makeChunk(completionId, created, model, {}, fr, openaiUsage));
+          if (event.finishReason) finishReason = mapFinishReason(event.finishReason);
+          usage = event.totalUsage ?? event.usage ?? usage ?? {};
+          applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
+          normalizeUsage(usage);
+          this.inputTokens = usage.inputTokens ?? 0;
+          this.outputTokens = usage.outputTokens ?? 0;
+          this.cachedInputTokens = usage.cachedInputTokens ?? 0;
           break;
         }
 
         case 'error': {
-          const msg = event.error?.message || event.message || 'Unknown error';
           this.upstreamError = mapCcEventError(event);
+          const msg = this.upstreamError.body.error.message;
           // 先映射再记日志，并把上游自带的状态/可重试性一并打出 ——
           // 排查容量/限流类问题时，真正需要的就是这两个字段
           log('warn', 'CC stream error', {
@@ -824,7 +930,17 @@ function createSseTranslator(model, completionId, created) {
           break;
         }
 
-        case 'reasoning-end': case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end': case 'tool-error': case 'text-end':
+        case 'abort':
+          abortedByUpstream = true;
+          break;
+
+        case 'cache-write-tokens': {
+          const cw = readCapturedCacheWriteTokens(event);
+          if (cw !== null) capturedCacheWriteTokens = cw;
+          break;
+        }
+
+        case 'reasoning-end': case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end': case 'tool-error': case 'tool-result': case 'text-end':
           // Silent - no user-visible content
           break;
         default:
@@ -837,12 +953,18 @@ function createSseTranslator(model, completionId, created) {
 
     /** 这次上游流若没有正常走完 finish，返回可读原因；正常则为 null。 */
     incompleteDetail() {
-      return incompleteUpstreamDetail(sawFinish, finishReason);
+      return abortedByUpstream ? 'upstream aborted stream' : incompleteUpstreamDetail(sawFinish, finishReason);
     },
 
     /** 获取 SSE 结束标记 */
     getDoneEvent() {
-      return 'data: [DONE]\n\n';
+      const terminal = makeChunk(completionId, created, model, {}, toOpenAIFinishReason(finishReason || 'stop'), {
+        prompt_tokens: this.inputTokens,
+        completion_tokens: this.outputTokens,
+        total_tokens: this.inputTokens + this.outputTokens,
+        prompt_tokens_details: { cached_tokens: this.cachedInputTokens },
+      });
+      return terminal + 'data: [DONE]\n\n';
     },
   };
 }
@@ -863,6 +985,7 @@ function makeChunk(id, created, model, delta, finishReason, usage) {
 // - outputTokens=0 → zero everything (anti false billing)
 function normalizeUsage(u) {
   if (!u) return;
+  u.cachedInputTokens ??= u.inputTokenDetails?.cacheReadTokens ?? 0;
   const ot = Number(u.outputTokens);
   if (!ot) {  // 0, null, undefined, NaN → zero input + cached (anti false billing)
     u.inputTokens = 0;
@@ -883,7 +1006,7 @@ function anthropicInputTokens(usage, noCacheOverride) {
   if (typeof noCacheOverride === 'number' && noCacheOverride >= 0) return noCacheOverride;
   const noCache = u.inputTokenDetails && u.inputTokenDetails.noCacheTokens;
   if (typeof noCache === 'number' && noCache >= 0) return noCache;
-  const cacheRead = u.cachedInputTokens || (u.inputTokenDetails && u.inputTokenDetails.cacheReadTokens) || 0;
+  const cacheRead = u.cachedInputTokens ?? u.inputTokenDetails?.cacheReadTokens ?? 0;
   const cacheWrite = (u.inputTokenDetails && u.inputTokenDetails.cacheWriteTokens) || 0;
   return Math.max(0, (u.inputTokens || 0) - cacheRead - cacheWrite);
 }
@@ -893,18 +1016,24 @@ function anthropicInputTokens(usage, noCacheOverride) {
 //   tool_use | tool-calls | tool_calls                    → tool_calls
 //   length | max_tokens | max_output_tokens
 //          | model_context_window_exceeded                → length
-//   /^(network|connection|upstream)[-_\s]?error$/i        → upstream_error
+//   error | /^(network|connection|upstream)[-_\s]?error$/i → upstream_error
 //   pause_turn                                            → pause_turn（原样保留）
 // 关键点：'length' 家族**不止 'length' 一个值**。max_output_tokens 与
 // model_context_window_exceeded 都是「输出被截断」，折成 stop/end_turn 等于
 // 把半截回答谎报成完整回答。未知值一律原样返回，宁可让它露出来也不要静默折成 stop。
+// 这里只是**内部**词汇表：露出来的值到出口会由 toOpenAIFinishReason 处理（连接失败族
+// 保原值走可重试 502，其余折成 stop），不会以非法 finish_reason 透给客户端。
+//
+// 例外：裸 'error' 必须并进 upstream_error。Command Code 在 provider 返回空响应时
+// 发 `finish` + `finishReason:"error"`；它不是可透出的业务值，原样返回会变成非法的
+// OpenAI finish_reason（严格客户端整条流反序列化失败），也会丢掉可重试语义。
 function mapFinishReason(reason) {
   const r = String(reason ?? '').trim().toLowerCase();
   if (!r) return 'stop';
   if (r === 'tool-calls' || r === 'tool_calls' || r === 'tool_use') return 'tool_calls';
   if (r === 'length' || r === 'max_tokens'
       || r === 'max_output_tokens' || r === 'model_context_window_exceeded') return 'length';
-  if (/^(?:network|connection|upstream)[-_\s]?error$/.test(r)) return 'upstream_error';
+  if (r === 'error' || /^(?:network|connection|upstream)[-_\s]?error$/.test(r)) return 'upstream_error';
   return r;
 }
 
@@ -945,7 +1074,7 @@ const CC_STATUS_MAP = {
   400: { status: 400, type: 'invalid_request_error' },
   401: { status: 401, type: 'authentication_error' },
   402: { status: 429, type: 'rate_limit_error' },       // payment required → rate limit
-  403: { status: 401, type: 'authentication_error' },
+  403: { status: 403, type: 'permission_error' },
   404: { status: 404, type: 'not_found' },
   422: { status: 400, type: 'invalid_request_error' },
   429: { status: 429, type: 'rate_limit_error' },
@@ -958,14 +1087,18 @@ function mapCcError(ccStatus, ccBody) {
   const mapped = CC_STATUS_MAP[ccStatus] || { status: 502, type: 'upstream_error' };
   let message = `CC API error (${ccStatus})`;
   let code = null;
+  let minVersion = null;
+  let docs = null;
 
   if (ccBody) {
     try {
       const parsed = JSON.parse(ccBody);
       message = parsed.error?.message || parsed.message || message;
-      // 上游错误体：{"success":false,"error":{"code":"BAD_REQUEST"|"USAGE_EXCEEDED",...}}
-      // code 是上游的机器可读错误分类（BAD_REQUEST / USAGE_EXCEEDED 等），透出来便于下游 SDK 与运维判定
+      // 上游错误体：{"success":false,"error":{"code":"BAD_REQUEST"|"USAGE_EXCEEDED"|"upgrade_required",...}}
+      // code 是上游的机器可读错误分类（BAD_REQUEST / USAGE_EXCEEDED / upgrade_required 等），透出来便于下游 SDK 与运维判定
       code = parsed.error?.code || parsed.code || null;
+      minVersion = parsed.error?.minVersion || parsed.minVersion || null;
+      docs = parsed.error?.docs || parsed.docs || null;
     } catch {
       message = ccBody.slice(0, 200) || message;
     }
@@ -983,12 +1116,48 @@ function mapCcError(ccStatus, ccBody) {
     };
   }
 
-  return { status: mapped.status, code, body: { error: { message, type: mapped.type, ...(code ? { code } : {}) } } };
+  // 上游 403 upgrade_required：保持 403 并透出 code/minVersion/docs，同时触发版本刷新
+  if (ccStatus === 403 && code === 'upgrade_required') {
+    maybeRefreshVersionOnUpgradeRequired();
+    return {
+      status: 403,
+      code,
+      minVersion,
+      body: {
+        error: {
+          message,
+          type: 'upgrade_required',
+          code,
+          ...(minVersion ? { minVersion } : {}),
+          ...(docs ? { docs } : {}),
+        },
+      },
+    };
+  }
+
+  return {
+    status: mapped.status,
+    code,
+    ...(minVersion ? { minVersion } : {}),
+    body: {
+      error: {
+        message,
+        type: mapped.type,
+        ...(code ? { code } : {}),
+        ...(minVersion ? { minVersion } : {}),
+        ...(docs ? { docs } : {}),
+      },
+    },
+  };
 }
 
 function mapCcEventError(event) {
-  const message = event.error?.message || event.message || 'Unknown CC error';
-  const code = event.error?.code || event.code || null;
+  const message = (typeof event?.error === 'string' && event.error)
+    ? event.error
+    : (event?.error?.message || event?.message || 'Unknown CC error');
+  const code = (typeof event?.error === 'object' ? event.error?.code : null) || event?.code || null;
+  const minVersion = (typeof event?.error === 'object' ? event.error?.minVersion : null) || event?.minVersion || null;
+  const docs = (typeof event?.error === 'object' ? event.error?.docs : null) || event?.docs || null;
   // 上游 error 事件除了 message 还可能自带 statusCode / isRetryable ——
   // CLI 的 readStreamErrorEvent 读的正是这两个字段，取值链是
   //   parseEmbeddedErrorJSON(message)?.status ?? error.statusCode ?? null
@@ -998,7 +1167,7 @@ function mapCcEventError(event) {
   const statusMatch = message.match(/^<(\d{3})>/);
   const reportedStatus = statusMatch
     ? Number(statusMatch[1])
-    : (Number.isInteger(event.error?.statusCode) ? event.error.statusCode : null);
+    : (typeof event?.error === 'object' && Number.isInteger(event.error?.statusCode) ? event.error.statusCode : null);
   const ccStatus = reportedStatus ?? 502;
   const mapped = CC_STATUS_MAP[ccStatus] || { status: 502, type: 'upstream_error' };
 
@@ -1013,8 +1182,35 @@ function mapCcEventError(event) {
     };
   }
 
-  return { status: mapped.status, code, reportedStatus,
-    body: { error: { message, type: mapped.type, ...(code ? { code } : {}) } } };
+  if (ccStatus === 403 && code === 'upgrade_required') {
+    maybeRefreshVersionOnUpgradeRequired();
+    return {
+      status: 403,
+      code,
+      minVersion,
+      reportedStatus,
+      body: {
+        error: {
+          message,
+          type: 'upgrade_required',
+          code,
+          ...(minVersion ? { minVersion } : {}),
+          ...(docs ? { docs } : {}),
+        },
+      },
+    };
+  }
+
+  return { status: mapped.status, code, ...(minVersion ? { minVersion } : {}), reportedStatus,
+    body: {
+      error: {
+        message,
+        type: mapped.type,
+        ...(code ? { code } : {}),
+        ...(minVersion ? { minVersion } : {}),
+        ...(docs ? { docs } : {}),
+      },
+    } };
 }
 
 // ── HTTP 请求处理 ──────────────────────────────────
@@ -1040,8 +1236,22 @@ function readBody(req) {
         settled = true;
         chunks.length = 0;
         const mb = Math.round(MAX_BODY_SIZE / 1024 / 1024);
-        const err = new Error(`Request body exceeds ${mb}MB limit`);
+        // 只报上限等于让人去猜自己超了多少 —— 客户端要据此决定"拆请求"还是"去申请提额"。
+        // nginx 开了 proxy_request_buffering 时会带 Content-Length，据此给出真实体积；
+        // 没有该头（chunked）时退回"已收到多少"，并标注它是下界。
+        const declared = Number.parseInt(req.headers['content-length'] ?? '', 10);
+        const known = Number.isFinite(declared) && declared > 0;
+        const bytes = known ? declared : totalSize;
+        const sizeNote = ` (body is ${(bytes / 1048576).toFixed(1)}MB${known ? '' : '+'})`;
+        log('warn', 'Request body rejected (too large)', {
+          path: req.url,
+          limitMB: mb,
+          bodyMB: +(bytes / 1048576).toFixed(1),
+          exact: known,
+        });
+        const err = new Error(`Request body exceeds ${mb}MB limit${sizeNote}`);
         err.statusCode = 413;
+        err.bodyBytes = bytes;
         reject(err);
         return;
       }
@@ -1086,20 +1296,73 @@ function waitDrain(res) {
   });
 }
 
-// 上游读空闲看门狗：复用单个定时器，避免「每个 chunk 新建一个 setTimeout 且从不清理」。
-// 实测每个待触发定时器滞留约 225B；稳态滞留 = 吞吐 × 超时窗口 × 每响应 chunk 数 × 225B
-// （50 rps × 2000 chunk × 30s ≈ 644MB，非流式 90s 窗口约为其三倍）。
-// arm() 用 refresh() 把窗口重置为「本轮 read 开始」，与原实现语义一致：超时只计 reader.read() 的等待。
 function createIdleWatchdog(timeoutMs) {
-  let rejectFn = null;
-  const expired = new Promise((_, reject) => { rejectFn = reject; });
-  expired.catch(() => {}); // 读循环退出后定时器才触发时，避免 unhandledRejection
-  const timer = setTimeout(() => rejectFn(new Error('STREAM_IDLE_TIMEOUT')), timeoutMs);
+  let rejectPending;
+  const timer = setTimeout(() => {
+    rejectPending?.(new Error('STREAM_IDLE_TIMEOUT'));
+    rejectPending = undefined;
+  }, timeoutMs);
   return {
-    arm() { timer.refresh(); return expired; },
+    read(reader) {
+      const input = reader.read();
+      timer.refresh();
+      return new Promise((resolve, reject) => {
+        rejectPending = reject;
+        input.then(value => {
+          if (rejectPending === reject) rejectPending = undefined;
+          resolve(value);
+        }, error => {
+          if (rejectPending === reject) rejectPending = undefined;
+          reject(error);
+        });
+      });
+    },
     dispose() { clearTimeout(timer); },
   };
 }
+
+function parseUpstreamRecord(trimmed) {
+  try {
+    const event = JSON.parse(trimmed);
+    if (typeof event?.type === 'string' && event.type.trim()) return event;
+  } catch {}
+  return { type: 'error', error: { statusCode: 502, message: 'Malformed upstream NDJSON record' } };
+}
+
+function validMessages(messages) {
+  return Array.isArray(messages) && messages.length > 0 && messages.every(message =>
+    typeof message?.role === 'string' && message.role.trim() &&
+    (!Array.isArray(message.content) || message.content.every(part => part && typeof part === 'object')));
+}
+
+const EMPTY_LINES = Object.freeze([]);
+
+function createNdjsonFramer() {
+  const decoder = new TextDecoder();
+  let remainder = '';
+  return {
+    push(bytes) {
+      const text = decoder.decode(bytes, { stream: true });
+      remainder += text;
+      if (!text.includes('\n')) return EMPTY_LINES;
+      const lines = remainder.split('\n');
+      remainder = lines.pop();
+      return lines;
+    },
+    finish() {
+      const last = remainder + decoder.decode();
+      remainder = '';
+      return last ? [last] : EMPTY_LINES;
+    },
+  };
+}
+
+const SSE_HEADERS = {
+  'Content-Type': 'text/event-stream',
+  'Cache-Control': 'no-cache',
+  'Connection': 'keep-alive',
+  'X-Accel-Buffering': 'no',
+};
 
 function sendJSON(res, status, data) {
   const headers = { 'Content-Type': 'application/json' };
@@ -1111,10 +1374,10 @@ function sendJSON(res, status, data) {
 }
 
 function getApiKey(headers) {
-  // Try Authorization: Bearer header (OpenAI SDK style)
+  // Try Authorization: Bearer header (OpenAI SDK style, scheme case-insensitive)
   const auth = headers['authorization'] || headers['Authorization'] || '';
-  if (auth.startsWith('Bearer ')) {
-    const match = auth.slice(7).match(/user_[a-zA-Z0-9_-]+/);
+  if (/^\s*bearer\s+/i.test(auth)) {
+    const match = auth.replace(/^\s*bearer\s+/i, '').match(/user_[a-zA-Z0-9_-]+/);
     if (match) return match[0];
   }
   // Fall back to x-api-key header (Anthropic SDK style)
@@ -1127,7 +1390,6 @@ function getApiKey(headers) {
 }
 
 // ── 上游 HTTP(S) 代理（issue #18）────────────────────
-// 仅作用于发往 CC 上游的请求（/alpha/generate、/provider/v1/models）。
 // 本地监听、/health 与 npm registry 版本检查都不经过代理。
 //
 // 零依赖实现：自己建立 CONNECT 隧道，再用 node:https 复用同一个 socket，
@@ -1272,12 +1534,11 @@ function upstreamFetch(urlStr, options) {
 // ── 流式转发 ────────────────────────────────────────
 
 async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCacheKey) {
-  const url = `${CFG.apiBase}/alpha/generate`;
-  const traceparent = generateTraceparent();
-  const sessionId = getSessionId(incomingHeaders, apiKey, promptCacheKey);
+  const url = `${CFG.apiBase}/v1/generate`;
+  const sessionId = getSessionId(incomingHeaders, apiKey, promptCacheKey, body);
   // CLI 的 toWireThreadId：只有合法 UUID 才放进信封，否则整个键省略。
   // 同时按 CLI 的键顺序重排：config, memory, taste, skills, permissionMode, threadId, mode, params
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(sessionId))) {
+  if (isWireUuid(sessionId)) {
     const ordered = {};
     for (const k of ['config', 'memory', 'taste', 'skills', 'permissionMode']) ordered[k] = body[k];
     ordered.threadId = sessionId;
@@ -1295,7 +1556,6 @@ async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCac
     'x-taste-learning': 'false',
     'x-session-id': sessionId,
     'Authorization': `Bearer ${apiKey}`,
-    'traceparent': traceparent,
   };
 
   if (CFG.zdr || incomingHeaders['x-cmd-zdr'] === '1') {
@@ -1327,6 +1587,11 @@ async function handleChatCompletions(req, res) {
     return;
   }
 
+  if (!openaiReq || typeof openaiReq !== 'object' || !validMessages(openaiReq.messages)) {
+    sendJSON(res, 400, { error: { message: 'messages must be a non-empty array', type: 'invalid_request_error' } });
+    return;
+  }
+
   const apiKey = getApiKey(req.headers);
   if (!apiKey) {
     sendJSON(res, 401, { error: { message: 'Missing API key. Send in Authorization: Bearer <key> or x-api-key header', type: 'auth_error' } });
@@ -1340,104 +1605,132 @@ async function handleChatCompletions(req, res) {
 
   // 构建 CC 请求体
   const ccBody = buildCcRequest(openaiReq);
+  // issue #20：ccBody 建好后，openaiReq 这棵 20MB 级对象树只剩 prompt_cache_key 还被用到。
+  // 先取出该值再断开引用，让这一份副本可以更早被 GC 回收（原来是整段请求期间一直活着）。
+  const promptCacheKey = openaiReq.prompt_cache_key;
+  openaiReq = null;
 
   // AbortController 用于客户端断连时真正打断 CC 上游（pi-commandcode-provider 模式）
-  const abortController = new AbortController();
+  // 每次尝试都换一个新的（已 abort 的 signal 不可复用）
+  let abortController = new AbortController();
   let aborted = false;
   // 提前初始化，断连回调/超时 catch 安全引用（避免块级作用域 ReferenceError）
   const startTime = Date.now();
   let bytesReceived = 0; let lastCcEvent = ''; let keepaliveCount = 0; let fullText = '';
   let reader = null;
   let translator = null;
+  let attempt = 0;
+  let upstreamError = null;   // 非流式路径解析出的上游语义错误（error 事件）
+  let delivered = false;      // 本次尝试是否真的把正常响应交付给了下游（用于重试后的日志/计数）
+
+  // 发起下一次尝试前，把本次尝试的上游连接收干净并记账。
+  // 只在「下游尚未收到任何字节」时调用 —— 下游没有开始过，重试才是无损的。
+  const rewindAttempt = async (message, fields) => {
+    try { reader?.cancel().catch(() => {}); } catch {}
+    try { abortController.abort(); } catch {}
+    upstreamRetryStats.rewinds++;
+    log('warn', message, {
+      path: '/v1/chat/completions',
+      model,
+      attempt,
+      maxAttempts: UPSTREAM_RETRY_MAX + 1,
+      elapsedMs: Date.now() - startTime,
+      ...fields,
+    });
+    await sleep(UPSTREAM_RETRY_BASE_MS * attempt);
+  };
+
+  // 下游断连检测：打断 CC 上游 + 记录日志 —— 必须挂在重试循环**之前**、无条件注册恰好一次。
+  // #50 初版把它放在「attempt === 1 且已拿到上游响应头」的分支里：而第 1 次尝试恰恰可能在
+  // 响应头之前就闪断（这正是重试特性要处理的场景），该分支永远走不到，之后所有尝试便
+  // 再也没有断连监听 —— 客户端已断开仍会继续打上游（白烧额度 / 放大 QPS），还会把
+  // 「对着空气交付」误记成 retry recovered（issue #55）。
+  // 回调读的 abortController 是每次尝试重绑的 let，闭包取到的永远是当前尝试的控制器，
+  // 所以注册一次即可，重试不需要重复挂载。
+  res.on('close', () => {
+    if (res.writableEnded) return; // Normal completion, not a disconnect
+    aborted = true;
+    const reason = lastCcEvent?.startsWith('tool-input') ? 'tool-input-silent-timeout'
+      : lastCcEvent?.includes('delta') ? 'streaming-active-disconnect'
+      : 'client-hangup';
+    abortController.signal.aborted || log('warn', 'Client disconnected', {
+      path: '/v1/chat/completions',
+      model, completionId, reason,
+      streaming: stream,
+      elapsedMs: Date.now() - startTime,
+      bytesSent: bytesReceived,
+      lastCcEvent: lastCcEvent || '(none)',
+      keepaliveCount,
+      inputTokens: translator?.inputTokens ?? 0,
+      outputTokens: translator?.outputTokens ?? 0,
+      cachedInputTokens: translator?.cachedInputTokens ?? 0,
+    });
+    if (!abortController.signal.aborted) {
+      // 断连前抢发 usage=0 终止 chunk，避免下游自行估算 token
+      try {
+        res.write(`data: ${JSON.stringify({
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created,
+          model,
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, prompt_tokens_details: { cached_tokens: 0 } },
+        })}\n\n`);
+        res.write('data: [DONE]\n\n');
+      } catch {}
+      try { abortController.abort(); } catch {}
+    }
+  });
+
+  // 上游闪断重试循环：只在「传输层闪断」且「尚未向下游写出任何字节」时
+  // 才再来一遍；正常路径第一轮即 break。循环体沿用原有缩进、未做重排，只为把 diff 控到最小。
+  attemptLoop: for (attempt = 1; attempt <= UPSTREAM_RETRY_MAX + 1; attempt++) {
+  // 退避期间客户端断开了：下游已经走了，再打一次上游只是白烧额度
+  if (attempt > 1 && aborted) {
+    log('info', 'Upstream retry abandoned (client disconnected during backoff)', {
+      path: '/v1/chat/completions', model, attempt, elapsedMs: Date.now() - startTime,
+    });
+    return;
+  }
+  // 每次尝试开始：重置本次请求的状态（上一次可能已被中断 / 半途失败）
+  abortController = new AbortController();
+  bytesReceived = 0; lastCcEvent = ''; keepaliveCount = 0; fullText = '';
+  reader = null; translator = null; upstreamError = null; delivered = false;
 
   try {
-    // 首次初始化（fingerprint + lifecycle）
-    await ensureInitialized(apiKey, abortController.signal);
     // 转发到 CC API（传入客户端 headers，用于提取 session ID）
-    const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal, openaiReq.prompt_cache_key);
+    const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal, promptCacheKey);
 
     if (!ccResponse.ok) {
       const errorText = await ccResponse.text().catch(() => '');
       const mapped = mapCcError(ccResponse.status, errorText);
-      log('error', 'CC API error', { status: ccResponse.status, code: mapped.code, body: summarizeUpstreamError(errorText) });
+      log('error', 'CC API error', { status: ccResponse.status, code: mapped.code, ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}), body: summarizeUpstreamError(errorText) });
       sendJSON(res, mapped.status, mapped.body);
       return;
     }
 
-    // 下游断连检测：打断 CC 上游 + 记录日志
-    res.on('close', () => {
-      if (res.writableEnded) return; // Normal completion, not a disconnect
-      aborted = true;
-      const reason = lastCcEvent?.startsWith('tool-input') ? 'tool-input-silent-timeout'
-        : lastCcEvent?.includes('delta') ? 'streaming-active-disconnect'
-        : 'client-hangup';
-      abortController.signal.aborted || log('warn', 'Client disconnected', {
-        path: '/v1/chat/completions',
-        model, completionId, reason,
-        streaming: stream,
-        elapsedMs: Date.now() - startTime,
-        bytesSent: bytesReceived,
-        lastCcEvent: lastCcEvent || '(none)',
-        keepaliveCount,
-        inputTokens: translator?.inputTokens ?? 0,
-        outputTokens: translator?.outputTokens ?? 0,
-        cachedInputTokens: translator?.cachedInputTokens ?? 0,
-      });
-      if (!abortController.signal.aborted) {
-        // 断连前抢发 usage=0 终止 chunk，避免下游自行估算 token
-        try {
-          res.write(`data: ${JSON.stringify({
-            id: completionId,
-            object: 'chat.completion.chunk',
-            created,
-            model,
-            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-            usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, prompt_tokens_details: { cached_tokens: 0 } },
-          })}\n\n`);
-          res.write('data: [DONE]\n\n');
-        } catch {}
-        try { abortController.abort(); } catch {}
-      }
-    });
-
     if (stream) {
       // ── 流式响应 ──
       translator = createSseTranslator(model, completionId, created);
-      let buffer = '';
       let started = false; // 延迟写 200 header，超时/output=0 时返回 JSON 429/502 让 SDK 自动重试
-      const decoder = new TextDecoder();
+      const framer = createNdjsonFramer();
       reader = ccResponse.body.getReader();
 
       const idle = createIdleWatchdog(STREAM_IDLE_TIMEOUT_MS);
       try {
         while (true) {
-          const result = await Promise.race([reader.read(), idle.arm()]);
+          const result = await idle.read(reader);
           const { done, value } = result;
           if (done) break;
           if (aborted) break;
           bytesReceived += value.length;
 
-          const chunkText = decoder.decode(value, { stream: true });
-          buffer += chunkText;
-          // 仅在新到数据含换行时才切分：buffer 中永不残留 '\n'，故无换行即无完整行。
-          // 避免对增长中的超长单行（大 tool-call / tool_result）反复做全量 split —— O(n²) → O(n)。
-          let lines = [];
-          if (chunkText.indexOf('\n') !== -1) {
-            lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-          }
-
           let hadOutput = false;
-          for (const line of lines) {
+          for (const line of framer.push(value)) {
             const events = translator.parseLine(line);
             if (events) {
               if (!started) {
-                res.writeHead(200, {
-                  'Content-Type': 'text/event-stream',
-                  'Cache-Control': 'no-cache',
-                  'Connection': 'keep-alive',
-                  'X-Accel-Buffering': 'no',
-                });
+                res.writeHead(200, SSE_HEADERS);
                 started = true;
               }
               for (const evt of events) res.write(evt);
@@ -1454,13 +1747,13 @@ async function handleChatCompletions(req, res) {
         }
 
         if (!aborted) {
-          // 成功完成一次请求，重置连续超时计数
-          consecutiveTimeouts = 0;
-          // 处理剩余 buffer
-          if (buffer.trim()) {
-            const events = translator.parseLine(buffer);
+          for (const line of framer.finish()) {
+            const events = translator.parseLine(line);
             if (events) {
-              if (!started) started = true;
+              if (!started) {
+                res.writeHead(200, SSE_HEADERS);
+                started = true;
+              }
               for (const evt of events) res.write(evt);
               await waitDrain(res);
             }
@@ -1471,20 +1764,19 @@ async function handleChatCompletions(req, res) {
               return;
             }
             try { res.write(`data: ${JSON.stringify(translator.upstreamError.body)}\n\n`); } catch {}
-          // 上游没有正常走完 finish（无 finish 事件 / provider 报连接失败）：
-          // 不能补一个 finish_reason 就 [DONE] —— 那等于把截断谎报成完整回答。
-          // 对齐 CLI：这一族一律按可重试的 502 处理。
-          // 必须排在零输出判定之前 —— 上游压根没发 finish 时，「no finish event」才是根因，
-          // 零输出只是它的表象（此时按 429 报会掩盖真实原因）。
           } else if (translator.incompleteDetail()) {
             const detail = translator.incompleteDetail();
+            if (!started && !aborted && attempt <= UPSTREAM_RETRY_MAX) {
+              await rewindAttempt('Upstream stream ended incomplete before first byte - retrying', { reason: detail });
+              continue attemptLoop;
+            }
             log('warn', 'Upstream stream incomplete', { path: '/v1/chat/completions', reason: detail });
             const err = incompleteUpstreamError(detail);
             try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
             if (!started) { sendJSON(res, err.status, err.body); return; }
             try { res.write(`data: ${JSON.stringify(err.body)}\n\n`); } catch {}
-          // 输出 token 为 0 时记为错误，避免下游异常计费
-          } else if (translator.outputTokens === 0) {
+          // 输出 token 为 0 且未产生任何内容 chunk 时记为错误，避免下游异常计费
+          } else if (translator.outputTokens === 0 && !translator.hasOutput) {
             try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
             if (!started) {
               sendJSON(res, 429, { error: { message: 'Empty response from upstream (zero output tokens)', type: 'rate_limit_error' }, retry_after: 10 });
@@ -1492,22 +1784,20 @@ async function handleChatCompletions(req, res) {
             }
             try { res.write(`data: ${JSON.stringify({ error: { message: 'Empty response from upstream (zero output tokens)', type: 'rate_limit_error' }, retry_after: 10 })}\n\n`); } catch {}
           } else {
+            consecutiveTimeouts = 0;
             if (!started) {
-              res.writeHead(200, {
-                'Content-Type': 'text/event-stream',
-                'Cache-Control': 'no-cache',
-                'Connection': 'keep-alive',
-                'X-Accel-Buffering': 'no',
-              });
+              res.writeHead(200, SSE_HEADERS);
               started = true;
             }
             res.write(translator.getDoneEvent());
+            delivered = true;
           }
         }
       } catch (e) {
         if (aborted) {
           // 客户端已断连，只清理（close handler 已调用 abortController.abort()）
-          try { reader.cancel(); } catch {}
+          // cancel() 返回 promise：不接住的话，连接已被对端掐断时会抛 UnhandledPromiseRejection
+          try { reader.cancel().catch(() => {}); } catch {}
         } else if (e.message === 'STREAM_IDLE_TIMEOUT') {
           log('warn', 'Stream idle timeout', {
             path: '/v1/chat/completions',
@@ -1522,7 +1812,7 @@ async function handleChatCompletions(req, res) {
             outputTokens: translator.outputTokens,
             cachedInputTokens: translator.cachedInputTokens,
           });
-          try { reader.cancel(); } catch {}
+          try { reader.cancel().catch(() => {}); } catch {}
           try { abortController.abort(); } catch {} // 打断 CC 上游，避免浪费 token
           consecutiveTimeouts++;
           const timeoutMsg = consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
@@ -1540,7 +1830,23 @@ async function handleChatCompletions(req, res) {
             // 下游若已僵死（不读也不断），由 CLIENT_DRAIN_TIMEOUT_MS 那条路径负责兜底。
             try { res.end(`data: ${JSON.stringify({ error: { message: timeoutMsg, type: 'rate_limit_error' }, retry_after: 5 })}\n\n`); } catch {}
           }
+        // 已经解析出上游语义错误（429/503 等）时不重试：那是有意传下来的信号，重试会把它吞掉
+        } else if (!started && !aborted && !translator?.upstreamError
+                   && attempt <= UPSTREAM_RETRY_MAX && isRetryableUpstreamError(e)) {
+          // 传输层闪断且尚未向下游写过任何字节 → 代理内部静默重试（下游全程无感）
+          await rewindAttempt('Upstream stream terminated before first byte - retrying', {
+            message: e.message,
+            cause: e.cause?.code || e.cause?.message || '(none)',
+          });
+          continue attemptLoop;
         } else {
+          // 传输层错误不要覆盖已经解析到的语义错误：把「上游容量不足」说成「代理挂了」是误导
+          if (translator?.upstreamError && !started) {
+            log('warn', 'Upstream terminated after a parsed semantic error', { message: e.message });
+            try { abortController.abort(); } catch {}
+            sendJSON(res, translator.upstreamError.status, translator.upstreamError.body);
+            return;
+          }
           log('error', 'Stream error', { message: e.message });
           try { abortController.abort(); } catch {} // 打断 CC 上游
           if (!started) {
@@ -1561,95 +1867,102 @@ async function handleChatCompletions(req, res) {
       let reasoningContent = '';
       let finishReason = 'stop';
       let sawFinish = false;
+      let abortedByUpstream = false;
       let usage = null;
+      let capturedCacheWriteTokens = null;
       let toolCalls = null;
-      let upstreamError = null;
 
       reader = ccResponse.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
+      const framer = createNdjsonFramer();
 
-      const processLines = () => {
-        const lines = buf.split('\n');
-        buf = lines.pop() || '';
+      const processLines = lines => {
         for (const line of lines) {
           const trimmed = line.trim();
           if (!trimmed || trimmed === '[DONE]' || trimmed.startsWith(':')) continue;
-          try {
-            const event = JSON.parse(trimmed);
-            switch (event.type) {
-              case 'text-delta': lastCcEvent = event.type; fullText += event.text || ''; break;
-              case 'reasoning-delta': lastCcEvent = event.type; reasoningContent += event.text || ''; break;
-              case 'tool-call':
-                lastCcEvent = event.type;
-                toolCalls = toolCalls || [];
-                toolCalls.push({
-                  id: event.toolCallId || ('call_' + randomUUID().slice(0, 8)),
-                  type: 'function',
-                  function: {
-                    name: event.toolName || '',
-                    arguments: typeof event.input === 'string' ? event.input : JSON.stringify(event.input || {}),
-                  },
-                });
-                break;
-              case 'finish-step':
-              case 'finish':
-                lastCcEvent = event.type;
-                sawFinish = true;
-                finishReason = mapFinishReason(event.finishReason || 'stop');
-                if (event.totalUsage) usage = event.totalUsage;
-                break;
-              case 'error':
-                lastCcEvent = event.type;
-                upstreamError = mapCcEventError(event);
-                log('warn', 'CC stream error (non-stream)', {
-                  message: event.error?.message || event.message,
-                  upstreamStatus: upstreamError.reportedStatus,
-                  upstreamRetryable: event.error?.isRetryable,
-                  code: upstreamError.code,
-                  mappedTo: upstreamError.status,
-                });
-                break;
-              // 无内容的事件：与流式翻译器的静默列表保持一致。
-              // text-start / start / start-step / reasoning-start 原先只在流式路径被识别，
-              // 非流式路径会掉进 default 打成 'Unknown CC event type' —— 上游每个响应都会发，
-              // 于是线上刷屏。它们本身不携带内容（内容在 text-delta），纯粹是噪音。
-              case 'text-start': case 'text-end': case 'start': case 'start-step':
-              case 'reasoning-start': case 'reasoning-end': case 'finish-step':
-              case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
-              case 'tool-error':
-                // Silent - no user-visible content
-                break;
-              default:
-                log('warn', 'Unknown CC event type', { type: event.type });
-                break;
+          if (upstreamError) return;
+          const event = parseUpstreamRecord(trimmed);
+          switch (event.type) {
+            case 'text-delta': lastCcEvent = event.type; fullText += event.text || event.delta || ''; break;
+            case 'reasoning-delta': lastCcEvent = event.type; reasoningContent += event.text || ''; break;
+            case 'tool-call':
+              lastCcEvent = event.type;
+              toolCalls = toolCalls || [];
+              toolCalls.push({
+                id: event.toolCallId || ('call_' + randomUUID().slice(0, 8)),
+                type: 'function',
+                function: {
+                  name: event.toolName || '',
+                  arguments: extractToolCallArgs(event),
+                },
+              });
+              break;
+            case 'finish-step':
+            case 'finish':
+              lastCcEvent = event.type;
+              sawFinish = true;
+              if (event.finishReason) finishReason = mapFinishReason(event.finishReason);
+              if (event.totalUsage || event.usage) usage = event.totalUsage || event.usage;
+              break;
+            case 'error':
+              lastCcEvent = event.type;
+              upstreamError = mapCcEventError(event);
+              log('warn', 'CC stream error (non-stream)', {
+                message: upstreamError.body.error.message,
+                upstreamStatus: upstreamError.reportedStatus,
+                upstreamRetryable: event.error?.isRetryable,
+                code: upstreamError.code,
+                mappedTo: upstreamError.status,
+              });
+              break;
+            case 'abort':
+              lastCcEvent = event.type;
+              abortedByUpstream = true;
+              break;
+            case 'cache-write-tokens': {
+              const cw = readCapturedCacheWriteTokens(event);
+              if (cw !== null) capturedCacheWriteTokens = cw;
+              break;
             }
-          } catch {}
+            case 'text-start': case 'text-end': case 'start': case 'start-step':
+            case 'reasoning-start': case 'reasoning-end':
+            case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
+            case 'tool-error': case 'tool-result':
+              // Silent - no user-visible content
+              break;
+            default:
+              log('warn', 'Unknown CC event type', { type: event.type });
+              break;
+          }
         }
       };
 
       const idle = createIdleWatchdog(NONSTREAM_IDLE_TIMEOUT_MS);
-      while (true) {
-        const result = await Promise.race([reader.read(), idle.arm()]);
-        const { done, value } = result;
-        if (done) break;
-        bytesReceived += value.length;
-        const chunkText = decoder.decode(value, { stream: true });
-        buf += chunkText;
-        // 无换行则不可能产生完整行，跳过全量 split（见 handleChatCompletions 流式段同处说明）
-        if (chunkText.indexOf('\n') !== -1) processLines();
+      try {
+        while (true) {
+          const result = await idle.read(reader);
+          const { done, value } = result;
+          if (done) break;
+          bytesReceived += value.length;
+          processLines(framer.push(value));
+        }
+      } finally {
+        idle.dispose();
       }
-      idle.dispose();
-      processLines();
+      processLines(framer.finish());
 
       if (upstreamError) {
         sendJSON(res, upstreamError.status, upstreamError.body);
         return;
       }
 
-      // 上游没有正常走完 finish —— 对齐 CLI 按可重试 502 处理，不谎报成功
-      const incomplete = incompleteUpstreamDetail(sawFinish, finishReason);
+      const incomplete = (abortedByUpstream)
+        ? 'upstream aborted stream'
+        : incompleteUpstreamDetail(sawFinish, finishReason);
       if (incomplete) {
+        if (!aborted && !upstreamError && attempt <= UPSTREAM_RETRY_MAX) {
+          await rewindAttempt('Upstream stream ended incomplete before first byte - retrying', { reason: incomplete });
+          continue attemptLoop;
+        }
         log('warn', 'Upstream stream incomplete', { path: '/v1/chat/completions', reason: incomplete });
         const err = incompleteUpstreamError(incomplete);
         try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
@@ -1657,8 +1970,7 @@ async function handleChatCompletions(req, res) {
         return;
       }
 
-      // 输出 token 为 0 时记为错误，避免下游异常计费
-      if ((usage?.outputTokens ?? 0) === 0) {
+      if (!fullText && !reasoningContent && !toolCalls && !(usage?.outputTokens > 0)) {
         try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
         sendJSON(res, 429, { error: { message: 'Empty response from upstream (zero output tokens)', type: 'rate_limit_error' }, retry_after: 10 });
         return;
@@ -1673,7 +1985,7 @@ async function handleChatCompletions(req, res) {
         choices: [{
           index: 0,
           message: Object.assign(
-            { role: 'assistant', content: fullText || null },
+            { role: 'assistant', content: fullText || (toolCalls ? null : '') },
             toolCalls ? { tool_calls: toolCalls } : {},
             reasoningContent ? { reasoning_content: reasoningContent } : {},
           ),
@@ -1681,6 +1993,7 @@ async function handleChatCompletions(req, res) {
         }],
     usage: (() => {
       if (!usage) usage = {};
+      applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
       normalizeUsage(usage);
       return {
         prompt_tokens: usage.inputTokens ?? 0,
@@ -1690,7 +2003,17 @@ async function handleChatCompletions(req, res) {
       };
     })(),
       });
+      delivered = true;
     }
+    // 只有本次尝试真的交付了正常响应才算「重试救回来了」；
+    // 已向下游报错的尝试（502/429）不能记成 recovered
+    if (attempt > 1 && delivered) {
+      upstreamRetryStats.recovered++;
+      log('info', 'Upstream retry recovered', {
+        path: '/v1/chat/completions', model, attempt, elapsedMs: Date.now() - startTime,
+      });
+    }
+    break attemptLoop;   // 本次尝试已完整处理（成功或已按语义返回错误）
   } catch (e) {
     if (abortController.signal.aborted) {
       log('warn', 'Request cancelled (client disconnected before CC response)', {
@@ -1698,6 +2021,7 @@ async function handleChatCompletions(req, res) {
         model,
         completionId,
       });
+      return; // 下游已断连：不再重试（res 已关闭）
     } else if (e.message === 'STREAM_IDLE_TIMEOUT') {
       log('warn', 'Stream idle timeout', {
         path: '/v1/chat/completions',
@@ -1710,7 +2034,7 @@ async function handleChatCompletions(req, res) {
         lastCcEvent: lastCcEvent || '(none)',
         partialLen: fullText ? fullText.length : 0,
       });
-      try { reader?.cancel(); } catch {}
+      try { reader?.cancel().catch(() => {}); } catch {}
       try { abortController.abort(); } catch {} // 打断 CC 上游
       consecutiveTimeouts++;
       const timeoutMsg = consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
@@ -1718,12 +2042,32 @@ async function handleChatCompletions(req, res) {
         : 'Response timeout - request timed out';
       res.setHeader('Retry-After', '5');
       sendJSON(res, 429, { error: { message: timeoutMsg, type: 'rate_limit_error', input_tokens: 0 }, retry_after: 5 });
+      return; // 超时已按语义回给下游（由下游决定是否重试），本代理不重试
+    // 已解析出上游语义错误（429/503 等）时不重试：那是有意传下来的信号，重试会把它吞掉
+    } else if (!res.headersSent && !aborted && !upstreamError && !translator?.upstreamError
+               && attempt <= UPSTREAM_RETRY_MAX && isRetryableUpstreamError(e)) {
+      // 传输层闪断且尚未向下游写出任何字节 → 代理内部静默重试（下游全程无感）
+      await rewindAttempt('Upstream error before first byte - retrying', {
+        message: e.message,
+        cause: e.cause?.code || e.cause?.message || '(none)',
+      });
+      continue attemptLoop;
     } else {
+      // 传输层错误不要覆盖已经解析到的语义错误：把「上游容量不足」说成「代理挂了」是误导
+      const semantic = upstreamError || translator?.upstreamError;
+      if (semantic && !res.headersSent) {
+        log('warn', 'Upstream terminated after a parsed semantic error', { message: e.message });
+        try { abortController.abort(); } catch {}
+        sendJSON(res, semantic.status, semantic.body);
+        return;
+      }
       log('error', 'Upstream error', { message: e.message });
       try { abortController.abort(); } catch {} // 打断 CC 上游
       sendJSON(res, 502, { error: { message: `Upstream error: ${e.message}`, type: 'proxy_error', input_tokens: 0 }, retry_after: 10 });
+      return;
     }
   }
+  }   // ← end of attemptLoop
 }
 
 // ── Anthropic /v1/messages 协议转换 ─────────────────
@@ -1745,8 +2089,29 @@ function mapAnthropicStopReason(finishReason) {
 // OpenAI 的 finish_reason 只有 stop | length | tool_calls | content_filter | function_call。
 // pause_turn 没有对应值：折成 'stop' 是谎报完成（正是要修的问题），
 // 折成 'length' 至少如实表达了「输出不完整」，下游的截断处理会做对的事。
+const OPENAI_FINISH_REASONS = new Set(['stop', 'length', 'tool_calls', 'content_filter', 'function_call']);
+
+// 内部规范化取值 → 可透出的 OpenAI finish_reason。必须**全函数**：任何非标准值
+// 原样写进 SSE / JSON body，严格客户端（GrokZen 的 FinishReason 是无兜底的枚举）
+// 会把整条流判成反序列化失败，丢的是已经流出去的回答。
+//
+// 三种未知值，两种待遇：
+//   · upstream_error —— 上游连接失败族，保留原值：流尾 incompleteDetail() /
+//     incompleteUpstreamDetail() 按可重试 502 上报（语义不动）。
+//   · 其余不认识的值（实测 'other'）—— 上游**确实发过** finish，只是原因不在标准
+//     词汇表里：AI SDK 把不认识的 finish_reason 归成 other，而「一个完成信号都没
+//     收到」在同一实现里归成 error，两者不是一回事。本代理另外两条协议面本来也
+//     就是这么判的（/v1/messages 的 mapAnthropicStopReason 默认 end_turn、
+//     /v1/responses 在 3152 行只拦 no finish / upstream_error，其余走
+//     response.completed），这里对齐成 stop；以前 chat 路径把它折成可重试 502 并
+//     写 response was truncated，既把「完成了但原因不认识」说成「没完成」，又白丢
+//     一轮回答（provider 若稳定返回 other 会重试到上限后整轮失败）。
 function toOpenAIFinishReason(finishReason) {
-  return finishReason === 'pause_turn' ? 'length' : finishReason;
+  if (finishReason === 'pause_turn') return 'length';
+  if (finishReason === 'upstream_error') return finishReason;
+  if (OPENAI_FINISH_REASONS.has(finishReason)) return finishReason;
+  log('warn', 'Unrecognized upstream finish reason', { reason: String(finishReason), mappedTo: 'stop' });
+  return 'stop';
 }
 
 // Generate a Claude-format fake signature for thinking blocks.
@@ -1891,10 +2256,42 @@ function convertAnthropicToOpenAI(anthropicReq) {
         // 暂存，tool_result 优先入队：OpenAI 语义要求 tool 消息紧跟 assistant 的
         // tool_calls，同一条 user 消息里的文本要排在 tool 结果之后
       }
+      const pendingToolImages = [];
       for (const tr of toolResults) {
-        const toolContent = typeof tr.content === 'string' ? tr.content
-          : Array.isArray(tr.content) ? tr.content.map(c => c.text || '').join('\n')
-          : String(tr.content || '');
+        let toolContent = '';
+        if (typeof tr.content === 'string') {
+          const r = extractInlineImages(tr.content);
+          toolContent = r.text;
+          for (const url of r.images) pendingToolImages.push({ type: 'image_url', image_url: { url }, _toolImage: true });
+        } else if (Array.isArray(tr.content)) {
+          const trTexts = [];
+          for (const c of tr.content) {
+            if (!c) continue;
+            if (c.type === 'image') {
+              const s = c.source || {};
+              const url = s.type === 'base64' && s.data
+                ? `data:${s.media_type || 'image/png'};base64,${s.data}`
+                : (s.url || '');
+              if (url.startsWith('data:')) {
+                if (url.length <= MAX_TOOL_IMAGE_URL) {
+                  pendingToolImages.push({ type: 'image_url', image_url: { url }, _toolImage: true });
+                  trTexts.push('[image]');
+                } else {
+                  trTexts.push('[image omitted: too large]');
+                }
+              } else if (url) {
+                trTexts.push(`[image: ${url}]`);
+              }
+            } else if (typeof c.text === 'string') {
+              const r = extractInlineImages(c.text);
+              if (r.text) trTexts.push(r.text);
+              for (const url of r.images) pendingToolImages.push({ type: 'image_url', image_url: { url }, _toolImage: true });
+            }
+          }
+          toolContent = trTexts.join('\n');
+        } else {
+          toolContent = tr.content == null ? '' : String(tr.content);
+        }
         // OpenAI 语义里 tool 消息的 name 是可选的；会话恢复等场景下 tool_use_id 可能
         // 找不到对应 assistant tool_use（历史被客户端裁剪），此时不硬塞空 name，
         // 避免 CC 上游报 "Tool result is missing"（issue #15）
@@ -1902,14 +2299,23 @@ function convertAnthropicToOpenAI(anthropicReq) {
         if (toolNameFromId[tr.tool_use_id]) toolMsg.name = toolNameFromId[tr.tool_use_id];
         openaiMessages.push(toolMsg);
       }
-      if (parts.length || textContent) {
-        // 单块纯文本仍用字符串（线格不变）；多块 / 带断点 / 含图片时用块数组（CLI 的形态）。
-        // 注意：content 为字符串时 parts 为空，必须用 textContent 判空（否则整条消息会丢）
-        const singleText = parts.length <= 1 && (parts.length === 0 || parts[0].type === 'text') && !textHasCache;
-        openaiMessages.push({ role: 'user', content: singleText ? textContent : parts });
+      if (parts.length || textContent || pendingToolImages.length) {
+        if (pendingToolImages.length) {
+          const combined = [
+            ...(parts.length ? parts : (textContent ? [{ type: 'text', text: textContent }] : [{ type: 'text', text: '[images returned by tool calls]' }])),
+            ...pendingToolImages,
+          ];
+          openaiMessages.push({ role: 'user', content: combined });
+        } else {
+          // 单块纯文本仍用字符串（线格不变）；多块 / 带断点 / 含图片时用块数组（CLI 的形态）。
+          // 注意：content 为字符串时 parts 为空，必须用 textContent 判空（否则整条消息会丢）
+          const singleText = parts.length <= 1 && (parts.length === 0 || parts[0].type === 'text') && !textHasCache;
+          openaiMessages.push({ role: 'user', content: singleText ? textContent : parts });
+        }
       }
     }
   }
+  trimToolImages(openaiMessages);
 
   // 3. Build OpenAI request
   const openaiReq = {
@@ -1978,17 +2384,18 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
   let currentBlockIndex = -1;
   let currentBlockType = null;
   let blockStarted = false;
+  let emittedContent = false;
   let inputTokens = 0;
   let outputTokens = 0;
   let cachedInputTokens = 0;
   let cacheWriteTokens = 0;
+  let capturedCacheWriteTokens = null;
   let noCacheTokens = -1;   // -1 = 上游未提供该字段，改用减法兜底
   let stopReason = null;
   // 归一化后的 finishReason（mapAnthropicStopReason 之前的值），用于判定「是否正常结束」
   let finishNorm = null;
-  // 是否见过终态 finish 事件。CLI 用同一个标志判定流是否被截断 —— 它只认 'finish'，
-  // 'finish-step' 不在 CLI 的事件集里，故这里同样只认 'finish'。
   let sawFinish = false;
+  let abortedByUpstream = false;
   let hasError = false;
   let currentThinkingText = ''; // accumulated thinking text for the open block
 
@@ -2023,14 +2430,121 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
     return '';
   }
 
-  // Open a new text block (closing any previous block first)
   function startTextBlock() {
     return startBlock('text', { type: 'text', text: '' });
   }
 
-  // Open a new thinking block (closing any previous block first)
   function startThinkingBlock() {
     return startBlock('thinking', { type: 'thinking', thinking: '' });
+  }
+
+  function processLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed === '[DONE]' || trimmed.startsWith(':')) return [];
+    const event = parseUpstreamRecord(trimmed);
+    ctx.lastCcEvent = event.type;
+
+    const out = [];
+    switch (event.type) {
+      case 'start': case 'start-step': case 'text-start': case 'reasoning-start':
+        break;
+
+      case 'reasoning-delta': {
+        const text = event.text || '';
+        if (!text) break;
+        const sb = startThinkingBlock();
+        currentThinkingText += text;
+        emittedContent = true;
+        ctx.hasOutput = true;
+        out.push(sb + `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: currentBlockIndex, delta: { type: 'thinking_delta', thinking: text } })}\n\n`);
+        break;
+      }
+
+      case 'text-delta': {
+        const text = event.text || event.delta || '';
+        if (!text) break;
+        const sb = startTextBlock();
+        emittedContent = true;
+        ctx.hasOutput = true;
+        out.push(sb + `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: currentBlockIndex, delta: { type: 'text_delta', text } })}\n\n`);
+        outputTokens += 1;
+        break;
+      }
+
+      case 'tool-call': {
+        const cb = closeTextBlock();
+        if (cb) out.push(cb);
+
+        const id = event.toolCallId || `toolu_${randomUUID().slice(0, 12)}`;
+        const name = event.toolName || '';
+        const input = extractToolCallArgs(event);
+
+        const tcIndex = nextBlockIndex++;
+        emittedContent = true;
+        ctx.hasOutput = true;
+        out.push(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: tcIndex, content_block: { type: 'tool_use', id, name, input: {} } })}\n\n`);
+        out.push(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: tcIndex, delta: { type: 'input_json_delta', partial_json: input } })}\n\n`);
+        out.push(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: tcIndex })}\n\n`);
+        outputTokens += 20;
+        break;
+      }
+
+      case 'finish-step':
+      case 'finish': {
+        sawFinish = true;
+        if (event.finishReason) {
+          finishNorm = mapFinishReason(event.finishReason);
+          stopReason = mapAnthropicStopReason(finishNorm);
+        }
+        const u = event.totalUsage || event.usage;
+        if (u) {
+          applyCapturedCacheWriteTokens(u, capturedCacheWriteTokens);
+          normalizeUsage(u);
+          inputTokens = u.inputTokens ?? inputTokens;
+          outputTokens = u.outputTokens ?? outputTokens;
+          cachedInputTokens = u.cachedInputTokens ?? cachedInputTokens;
+          cacheWriteTokens = u.inputTokenDetails?.cacheWriteTokens ?? cacheWriteTokens;
+          if (typeof u.inputTokenDetails?.noCacheTokens === 'number') {
+            noCacheTokens = u.inputTokenDetails.noCacheTokens;
+          }
+          ctx.inputTokens = inputTokens;
+          ctx.outputTokens = outputTokens;
+          ctx.cachedInputTokens = cachedInputTokens;
+        }
+        break;
+      }
+
+      case 'error': {
+        hasError = true;
+        const upstreamError = mapCcEventError(event);
+        ctx.upstreamError = upstreamError;
+        // 尚未流出任何内容时不提前 yield error，让 handleMessages 决定返回真实 HTTP 状态码
+        if (emittedContent) {
+          out.push(`event: error\ndata: ${JSON.stringify({ type: 'error', error: upstreamError.body.error })}\n\n`);
+        }
+        break;
+      }
+
+      case 'abort':
+        abortedByUpstream = true;
+        break;
+
+      case 'cache-write-tokens': {
+        const cw = readCapturedCacheWriteTokens(event);
+        if (cw !== null) {
+          capturedCacheWriteTokens = cw;
+          if (!cacheWriteTokens) cacheWriteTokens = cw;
+        }
+        break;
+      }
+
+      case 'reasoning-end': case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end': case 'tool-error': case 'tool-result': case 'text-end':
+        break;
+      default:
+        log('warn', 'Unknown CC event type', { type: event.type });
+        break;
+    }
+    return out;
   }
 
   // Emit message_start (always the first event)
@@ -2047,146 +2561,46 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
   })}\n\n`;
 
   const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
+  const framer = createNdjsonFramer();
   const idle = createIdleWatchdog(STREAM_IDLE_TIMEOUT_MS);
 
   try {
     while (true) {
-      const result = await Promise.race([reader.read(), idle.arm()]);
+      const result = await idle.read(reader);
       const { done, value } = result;
       if (done) break;
       ctx.bytesReceived += value.length;
-      const chunkText = decoder.decode(value, { stream: true });
-      buffer += chunkText;
-      // 同 handleChatCompletions：无换行即无完整行，跳过全量 split
-      let lines = [];
-      if (chunkText.indexOf('\n') !== -1) {
-        lines = buffer.split('\n');
-        buffer = lines.pop() || '';
+      for (const line of framer.push(value)) {
+        for (const evt of processLine(line)) yield evt;
+        if (hasError) break;
       }
-
-      let hadOutput = false;
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed === '[DONE]') continue;
-        let event;
-        try { event = JSON.parse(trimmed); } catch { continue; }
-        if (!event.type) continue;
-        ctx.lastCcEvent = event.type;
-
-        switch (event.type) {
-          case 'start': case 'start-step': case 'text-start': case 'reasoning-start':
-            // Signal events, no user-visible data
-            break;
-
-          case 'reasoning-delta': {
-            // CC reasoning → Anthropic thinking block (Claude Code shows this as thinking)
-            const text = event.text || '';
-            if (!text) break;
-            const startBlock = startThinkingBlock();
-            currentThinkingText += text;
-            yield startBlock + `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: currentBlockIndex, delta: { type: 'thinking_delta', thinking: text } })}\n\n`;
-            hadOutput = true;
-            break;
-          }
-
-          case 'text-delta': {
-            const text = event.text || '';
-            const startBlock = startTextBlock();
-            yield startBlock + `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: currentBlockIndex, delta: { type: 'text_delta', text } })}\n\n`;
-            outputTokens += 1;
-            hadOutput = true;
-            break;
-          }
-
-          case 'tool-call': {
-            // Close any pending text block
-            const closeBlock = closeTextBlock();
-            if (closeBlock) yield closeBlock;
-
-            const id = event.toolCallId || `toolu_${randomUUID().slice(0, 12)}`;
-            const name = event.toolName || '';
-            const input = typeof event.input === 'string' ? event.input : JSON.stringify(event.input || {});
-
-            const tcIndex = nextBlockIndex++;
-            yield `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: tcIndex, content_block: { type: 'tool_use', id, name, input: {} } })}\n\n`;
-            yield `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: tcIndex, delta: { type: 'input_json_delta', partial_json: input } })}\n\n`;
-            yield `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: tcIndex })}\n\n`;
-            outputTokens += 20;
-            break;
-          }
-
-          case 'finish-step':
-          case 'finish': {
-            // 上游的 finishReason 是 'tool-calls'（连字符），必须先过 mapFinishReason 规范化成
-            // 'tool_calls'，否则会掉进 mapAnthropicStopReason 的 default 变成 end_turn。
-            // 真机实测踩到过：工具调用成功但 stop_reason 报 end_turn。
-            sawFinish = true;   // finish-step 与 finish 都算完成信号
-            if (event.finishReason) {
-              finishNorm = mapFinishReason(event.finishReason);
-              stopReason = mapAnthropicStopReason(finishNorm);
-            }
-            const u = event.totalUsage || event.usage;
-            if (u) {
-              normalizeUsage(u);
-              inputTokens = u.inputTokens ?? inputTokens;
-              outputTokens = u.outputTokens ?? outputTokens;
-              cachedInputTokens = u.cachedInputTokens ?? cachedInputTokens;
-              cacheWriteTokens = u.inputTokenDetails?.cacheWriteTokens ?? cacheWriteTokens;
-              if (typeof u.inputTokenDetails?.noCacheTokens === 'number') {
-                noCacheTokens = u.inputTokenDetails.noCacheTokens;
-              }
-              ctx.inputTokens = inputTokens;
-              ctx.outputTokens = outputTokens;
-              ctx.cachedInputTokens = cachedInputTokens;
-            }
-            // 上游未回报 usage 时保留本地按 delta 计数的估算值——清零会把有内容的
-            // 响应误判成零输出（触发 429）。未知字段保持原值即可。
-            break;
-          }
-
-          case 'error': {
-            hasError = true;
-            const upstreamError = mapCcEventError(event);
-            ctx.upstreamError = upstreamError;
-            yield `event: error\ndata: ${JSON.stringify({ type: 'error', error: upstreamError.body.error })}\n\n`;
-            break;
-          }
-
-          case 'reasoning-end': case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end': case 'tool-error': case 'text-end':
-            // Silent - no user-visible content
-            break;
-          default:
-            log('warn', 'Unknown CC event type', { type: event.type });
-            break;
-        }
-      }
+      if (hasError) break;
     }
 
-    // 无论上游是否回报 usage，都把本地计数同步进 ctx（零输出判定与超时日志依赖它）。
-    // 注意：ctx.inputTokens 保存的是上游原始总数，仅供日志排查；
-    // message_delta 的 input_tokens 走 anthropicInputTokens / noCacheTokens 换算，不读它。
+    if (!hasError) {
+      for (const line of framer.finish()) for (const evt of processLine(line)) yield evt;
+    }
+
     ctx.inputTokens = inputTokens;
     ctx.outputTokens = outputTokens;
     ctx.cachedInputTokens = cachedInputTokens;
     ctx.cacheWriteTokens = cacheWriteTokens;
 
-    // Finalize — close pending text block, emit message_delta + message_stop
     if (!hasError) {
-      const closeBlock = closeTextBlock();
-      if (closeBlock) yield closeBlock;
+      const closeBlockEv = closeTextBlock();
+      if (closeBlockEv && emittedContent) yield closeBlockEv;
 
-      // 上游没有正常走完 finish（无 finish 事件 / provider 报连接失败）：
-      // 绝不能补一个 end_turn 就 message_stop —— 那等于把截断谎报成完整回答。
-      // 对齐 CLI：这一族一律按可重试错误处理。
-      const incomplete = incompleteUpstreamDetail(sawFinish, finishNorm);
+      const incomplete = (abortedByUpstream)
+        ? 'upstream aborted stream'
+        : incompleteUpstreamDetail(sawFinish, finishNorm);
+      ctx.incomplete = incomplete;
       if (incomplete) {
-        log('warn', 'Upstream stream incomplete', { path: '/v1/messages', reason: incomplete });
-        yield `event: error\ndata: ${JSON.stringify({ type: 'error', error: incompleteUpstreamError(incomplete).body.error })}\n\n`;
-      // 输出 token 为 0 时记为错误，避免下游异常计费
-      } else if (outputTokens === 0) {
-        yield `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Empty response from upstream (zero output tokens)' }, retry_after: 10 })}\n\n`;
+        if (emittedContent) {
+          log('warn', 'Upstream stream incomplete', { path: '/v1/messages', reason: incomplete });
+          yield `event: error\ndata: ${JSON.stringify({ type: 'error', error: incompleteUpstreamError(incomplete).body.error })}\n\n`;
+        }
+      } else if (outputTokens === 0 && !emittedContent) {
+        // 留给 handleMessages 判断返回 429 JSON
       } else {
         yield `event: message_delta\ndata: ${JSON.stringify({
           type: 'message_delta',
@@ -2195,7 +2609,6 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
             output_tokens: outputTokens,
             cache_read_input_tokens: cachedInputTokens,
             cache_creation_input_tokens: cacheWriteTokens || 0,
-            // 只计非缓存部分；否则下游把 input 与 cache_read 相加会得到约两倍（issue #25）
             input_tokens: noCacheTokens >= 0
               ? noCacheTokens
               : Math.max(0, inputTokens - cachedInputTokens - (cacheWriteTokens || 0)),
@@ -2206,9 +2619,8 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
       }
     }
   } finally {
-    // 确保流中断时通知上游
     idle.dispose();
-    try { reader.cancel(); } catch {}
+    try { reader.cancel().catch(() => {}); } catch {}
   }
 }
 
@@ -2236,6 +2648,11 @@ async function handleMessages(req, res) {
     return;
   }
 
+  if (!anthropicReq || typeof anthropicReq !== 'object' || !validMessages(anthropicReq.messages)) {
+    sendAnthropicError(res, 400, 'invalid_request_error', 'messages must be a non-empty array');
+    return;
+  }
+
   const apiKey = getApiKey(req.headers);
   if (!apiKey) {
     sendJSON(res, 401, { type: 'error', error: { type: 'authentication_error', message: 'Missing API key. Send in Authorization: Bearer <key> or x-api-key header' } });
@@ -2243,39 +2660,46 @@ async function handleMessages(req, res) {
   }
 
   const stream = anthropicReq.stream === true;
-  const model = anthropicReq.model || 'claude-sonnet-4-6';
 
   // Convert Anthropic → OpenAI → CC
-  const openaiReq = convertAnthropicToOpenAI(anthropicReq);
+  let openaiReq = convertAnthropicToOpenAI(anthropicReq);
+  const model = openaiReq.model;
   const ccBody = buildCcRequest(openaiReq);
+  openaiReq = null;
+  anthropicReq = null;
 
-  const abortController = new AbortController();
+  let abortController = new AbortController();
   let aborted = false;
-  // 提前初始化，断连回调/超时 catch 安全引用（避免块级作用域 ReferenceError）
   const startTime = Date.now();
   let messageId = '';
   let reader = null;
   let bytesReceived = 0; let lastCcEvent = ''; let fullText = '';
+  let started = false;
+  let attempt = 0;
+  let upstreamError = null;
+  let delivered = false;
 
-  try {
-    // 首次初始化（fingerprint + lifecycle）
-    await ensureInitialized(apiKey, abortController.signal);
-    const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal);
+  const rewindAttempt = async (message, fields) => {
+    try { reader?.cancel().catch(() => {}); } catch {}
+    try { abortController.abort(); } catch {}
+    upstreamRetryStats.rewinds++;
+    log('warn', message, {
+      path: '/v1/messages',
+      model,
+      attempt,
+      maxAttempts: UPSTREAM_RETRY_MAX + 1,
+      elapsedMs: Date.now() - startTime,
+      ...fields,
+    });
+    await sleep(UPSTREAM_RETRY_BASE_MS * attempt);
+  };
 
-    if (!ccResponse.ok) {
-      const errorText = await ccResponse.text().catch(() => '');
-      const mapped = mapCcError(ccResponse.status, errorText);
-      log('error', 'CC API error (Anthropic)', { status: ccResponse.status, code: mapped.code, body: summarizeUpstreamError(errorText) });
-      sendAnthropicError(res, mapped.status, mapped.body.error.type, mapped.body.error.message);
-      return;
-    }
-
-    // 下游断连检测：打断 CC 上游 + 记录日志
-    res.on('close', () => {
-      if (res.writableEnded) return; // Normal completion, not a disconnect
-      aborted = true;
-      if (!abortController.signal.aborted) {
-        // 断连前抢发 usage=0 终止事件，避免下游自行估算 token
+  // 下游断连检测：挂在重试循环之前，覆盖首次连接与重连退避期
+  res.on('close', () => {
+    if (res.writableEnded) return;
+    aborted = true;
+    if (!abortController.signal.aborted) {
+      if (stream && started) {
         try {
           res.write(`event: message_delta\ndata: ${JSON.stringify({
             type: 'message_delta',
@@ -2284,31 +2708,43 @@ async function handleMessages(req, res) {
           })}\n\n`);
           res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
         } catch {}
-        try { abortController.abort(); } catch {}
       }
-      log('warn', 'Client disconnected', {
-        path: '/v1/messages',
-        model,
-        messageId,
-        streaming: stream,
-        elapsedMs: Date.now() - startTime,
-      });
+      try { abortController.abort(); } catch {}
+    }
+    log('warn', 'Client disconnected', {
+      path: '/v1/messages',
+      model,
+      messageId,
+      streaming: stream,
+      elapsedMs: Date.now() - startTime,
     });
+  });
+
+  attemptLoop: for (attempt = 1; attempt <= UPSTREAM_RETRY_MAX + 1; attempt++) {
+  if (attempt > 1 && aborted) {
+    log('info', 'Upstream retry abandoned (client disconnected during backoff)', {
+      path: '/v1/messages', model, attempt, elapsedMs: Date.now() - startTime,
+    });
+    return;
+  }
+  abortController = new AbortController();
+  bytesReceived = 0; lastCcEvent = ''; fullText = '';
+  reader = null; started = false; upstreamError = null; delivered = false;
+  let ctx = null;
+
+  try {
+    const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal);
+
+    if (!ccResponse.ok) {
+      const errorText = await ccResponse.text().catch(() => '');
+      const mapped = mapCcError(ccResponse.status, errorText);
+      log('error', 'CC API error (Anthropic)', { status: ccResponse.status, code: mapped.code, ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}), body: summarizeUpstreamError(errorText) });
+      sendAnthropicError(res, mapped.status, mapped.body.error.type, mapped.body.error.message, mapped.body.retry_after);
+      return;
+    }
 
     if (stream) {
-      // ── 流式 Anthropic SSE ──
-      // 行为与 /v1/chat/completions 对齐：首个上游事件（thinking/text/tool_use）到达即
-      // 发 header——之前扣到 text_delta 才发，推理模型 thinking 阶段客户端收不到任何
-      // 字节，触发下游 60s 首字节超时（context canceled）。message_start 仍缓冲：
-      // 完全无输出时还能回 JSON 429/502 让 SDK 自动重试（同 chat 端点）。
-      let started = false;
       const buf = [];
-      const SSE_HEADERS = {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-        'X-Accel-Buffering': 'no',
-      };
       const flushBuf = async () => {
         if (!started) {
           res.writeHead(200, SSE_HEADERS);
@@ -2319,22 +2755,16 @@ async function handleMessages(req, res) {
         await waitDrain(res);
       };
 
-      // 心跳：等价于 chat 端点的 ': keepalive'——chat 在每轮读到静默事件时发注释行，
-      // Anthropic 翻译器会吞掉 signal 事件，这里改用空闲计时发 ping（Anthropic 标准
-      // 事件，官方 SDK 会忽略），覆盖上游排队/长 thinking 的静默窗口
       let lastSentAt = Date.now();
       const heartbeat = setInterval(() => {
-        // 不向已积压的下游继续塞数据：定时器回调是同步的，无法 await waitDrain，
-        // 因此用 writableNeedDrain 直接跳过本轮心跳（背压场景下少发一个 ping 无副作用）
         if (started && !aborted && !res.writableEnded && !res.writableNeedDrain && Date.now() - lastSentAt > 15000) {
           try { res.write('event: ping\ndata: {"type":"ping"}\n\n'); lastSentAt = Date.now(); } catch {}
         }
       }, 5000);
 
-      let ctx;
       try {
         messageId = 'msg_' + randomUUID().slice(0, 12);
-        ctx = { bytesReceived: 0, lastCcEvent: '', inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, upstreamError: null };
+        ctx = { bytesReceived: 0, lastCcEvent: '', inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, upstreamError: null, incomplete: null, hasOutput: false };
         const generator = createAnthropicSseTranslator(ccResponse, model, messageId, ctx);
         for await (const event of generator) {
           if (aborted) break;
@@ -2351,7 +2781,6 @@ async function handleMessages(req, res) {
         }
 
         if (!aborted) {
-          consecutiveTimeouts = 0;
           if (ctx.upstreamError) {
             if (!started) {
               sendAnthropicError(
@@ -2359,10 +2788,23 @@ async function handleMessages(req, res) {
                 ctx.upstreamError.status,
                 ctx.upstreamError.body.error.type,
                 ctx.upstreamError.body.error.message,
+                ctx.upstreamError.body.retry_after,
               );
+              return;
             }
-            // started 时 error 事件已在循环中经 SSE 下发，按规范 error 事件即终结
-          } else if (ctx.outputTokens === 0) {
+          } else if (ctx.incomplete) {
+            if (!started && attempt <= UPSTREAM_RETRY_MAX) {
+              await rewindAttempt('Upstream stream ended incomplete before first byte - retrying', { reason: ctx.incomplete });
+              continue attemptLoop;
+            }
+            if (!started) {
+              log('warn', 'Upstream stream incomplete', { path: '/v1/messages', reason: ctx.incomplete });
+              const err = incompleteUpstreamError(ctx.incomplete);
+              try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
+              sendAnthropicError(res, err.status, err.body.error.type, err.body.error.message, err.retry_after);
+              return;
+            }
+          } else if (ctx.outputTokens === 0 && !ctx.hasOutput) {
             try { abortController.abort(); } catch {}
             if (!started) {
               sendAnthropicError(res, 429, 'rate_limit_error', 'Empty response from upstream (zero output tokens)', 10);
@@ -2370,12 +2812,14 @@ async function handleMessages(req, res) {
             }
             await flushBuf();
           } else {
+            consecutiveTimeouts = 0;
             await flushBuf();
+            delivered = true;
           }
         }
       } catch (e) {
         if (aborted) {
-          // 客户端已断连，只清理（close handler 已调用 abortController.abort()）
+          // 客户端已断连
         } else if (e.message === 'STREAM_IDLE_TIMEOUT') {
           log('warn', 'Stream idle timeout', {
             path: '/v1/messages',
@@ -2390,26 +2834,33 @@ async function handleMessages(req, res) {
             outputTokens: ctx.outputTokens,
             cachedInputTokens: ctx.cachedInputTokens,
           });
-          try { abortController.abort(); } catch {} // 打断 CC 上游
+          try { abortController.abort(); } catch {}
+          consecutiveTimeouts++;
+          const timeoutMsg = consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
+            ? 'Response timeout - try reducing context length (summarize earlier messages)'
+            : 'Response timeout - request timed out';
           if (!started) {
-            consecutiveTimeouts++;
-            const timeoutMsg = consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
-              ? 'Response timeout - try reducing context length (summarize earlier messages)'
-              : 'Response timeout - request timed out';
-            sendAnthropicError(res, 429, 'rate_limit_error', timeoutMsg);
+            sendAnthropicError(res, 429, 'rate_limit_error', timeoutMsg, 5);
             return;
           }
           if (!res.writableEnded) {
-            consecutiveTimeouts++;
-            const timeoutMsg = consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
-              ? 'Response timeout - try reducing context length (summarize earlier messages)'
-              : 'Response timeout - request timed out';
-            // end() 而不是 destroy()：理由见 handleChatCompletions 流式超时分支
             try { res.end(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: timeoutMsg }, retry_after: 5 })}\n\n`); } catch {}
           }
+        } else if (!started && !aborted && !ctx?.upstreamError && attempt <= UPSTREAM_RETRY_MAX && isRetryableUpstreamError(e)) {
+          await rewindAttempt('Upstream stream terminated before first byte - retrying', {
+            message: e.message,
+            cause: e.cause?.code || e.cause?.message || '(none)',
+          });
+          continue attemptLoop;
         } else {
+          if (ctx?.upstreamError && !started) {
+            log('warn', 'Upstream terminated after a parsed semantic error', { message: e.message });
+            try { abortController.abort(); } catch {}
+            sendAnthropicError(res, ctx.upstreamError.status, ctx.upstreamError.body.error.type, ctx.upstreamError.body.error.message, ctx.upstreamError.body.retry_after);
+            return;
+          }
           log('error', 'Anthropic stream error', { message: e.message });
-          try { abortController.abort(); } catch {} // 打断 CC 上游
+          try { abortController.abort(); } catch {}
           if (!started) {
             sendAnthropicError(res, 502, 'proxy_error', `Upstream error: ${e.message}`, 10);
             return;
@@ -2427,99 +2878,106 @@ async function handleMessages(req, res) {
       if (!res.writableEnded) res.end();
     } else {
       // ── 非流式 Anthropic JSON ──
-      const messageId = 'msg_' + randomUUID().slice(0, 12);
+      const msgId = 'msg_' + randomUUID().slice(0, 12);
+      messageId = msgId;
       let finishReason = 'stop';
       let sawFinish = false;
+      let abortedByUpstream = false;
       let usage = null;
+      let capturedCacheWriteTokens = null;
       let toolCalls = null;
-      let thinkingText = ''; // CC reasoning → Anthropic thinking block
-      let upstreamError = null;
+      let thinkingText = '';
 
       reader = ccResponse.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
+      const framer = createNdjsonFramer();
 
-      const processLines = () => {
-        const lines = buf.split('\n');
-        buf = lines.pop() || '';
+      const processLines = lines => {
         for (const line of lines) {
           const trimmed = line.trim();
-          if (!trimmed || trimmed === '[DONE]') continue;
-          try {
-            const event = JSON.parse(trimmed);
-            switch (event.type) {
-              case 'text-delta': lastCcEvent = event.type; fullText += event.text || ''; break;
-              case 'reasoning-delta': lastCcEvent = event.type; thinkingText += event.text || ''; break;
-              case 'tool-call':
-                lastCcEvent = event.type;
-                (toolCalls = toolCalls || []).push({
-                  id: event.toolCallId || ('call_' + randomUUID().slice(0, 8)),
-                  type: 'function',
-                  function: {
-                    name: event.toolName || '',
-                    arguments: typeof event.input === 'string' ? event.input : JSON.stringify(event.input || {}),
-                  },
-                });
-                break;
-              case 'finish-step':
-              case 'finish':
-                lastCcEvent = event.type;
-                sawFinish = true;
-                finishReason = mapFinishReason(event.finishReason || 'stop');
-                if (event.totalUsage || event.usage) usage = event.totalUsage || event.usage;
-                break;
-              case 'error':
-                lastCcEvent = event.type;
-                upstreamError = mapCcEventError(event);
-                log('warn', 'CC error (Anthropic non-stream)', {
-                  message: event.error?.message || event.message,
-                  upstreamStatus: upstreamError.reportedStatus,
-                  upstreamRetryable: event.error?.isRetryable,
-                  code: upstreamError.code,
-                  mappedTo: upstreamError.status,
-                });
-                break;
-              // 无内容的事件：与流式翻译器的静默列表保持一致。
-              // text-start / start / start-step / reasoning-start 原先只在流式路径被识别，
-              // 非流式路径会掉进 default 打成 'Unknown CC event type' —— 上游每个响应都会发，
-              // 于是线上刷屏。它们本身不携带内容（内容在 text-delta），纯粹是噪音。
-              case 'text-start': case 'text-end': case 'start': case 'start-step':
-              case 'reasoning-start': case 'reasoning-end': case 'finish-step':
-              case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
-              case 'tool-error':
-                // Silent - no user-visible content
-                break;
-              default:
-                log('warn', 'Unknown CC event type', { type: event.type });
-                break;
+          if (!trimmed || trimmed === '[DONE]' || trimmed.startsWith(':')) continue;
+          if (upstreamError) return;
+          const event = parseUpstreamRecord(trimmed);
+          switch (event.type) {
+            case 'text-delta': lastCcEvent = event.type; fullText += event.text || event.delta || ''; break;
+            case 'reasoning-delta': lastCcEvent = event.type; thinkingText += event.text || ''; break;
+            case 'tool-call':
+              lastCcEvent = event.type;
+              (toolCalls = toolCalls || []).push({
+                id: event.toolCallId || ('call_' + randomUUID().slice(0, 8)),
+                type: 'function',
+                function: {
+                  name: event.toolName || '',
+                  arguments: extractToolCallArgs(event),
+                },
+              });
+              break;
+            case 'finish-step':
+            case 'finish':
+              lastCcEvent = event.type;
+              sawFinish = true;
+              if (event.finishReason) finishReason = mapFinishReason(event.finishReason);
+              if (event.totalUsage || event.usage) usage = event.totalUsage || event.usage;
+              break;
+            case 'error':
+              lastCcEvent = event.type;
+              upstreamError = mapCcEventError(event);
+              log('warn', 'CC error (Anthropic non-stream)', {
+                message: upstreamError.body.error.message,
+                upstreamStatus: upstreamError.reportedStatus,
+                upstreamRetryable: event.error?.isRetryable,
+                code: upstreamError.code,
+                mappedTo: upstreamError.status,
+              });
+              break;
+            case 'abort':
+              lastCcEvent = event.type;
+              abortedByUpstream = true;
+              break;
+            case 'cache-write-tokens': {
+              const cw = readCapturedCacheWriteTokens(event);
+              if (cw !== null) capturedCacheWriteTokens = cw;
+              break;
             }
-          } catch {}
+            case 'text-start': case 'text-end': case 'start': case 'start-step':
+            case 'reasoning-start': case 'reasoning-end':
+            case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
+            case 'tool-error': case 'tool-result':
+              break;
+            default:
+              log('warn', 'Unknown CC event type', { type: event.type });
+              break;
+          }
         }
       };
 
       const idle = createIdleWatchdog(NONSTREAM_IDLE_TIMEOUT_MS);
-      while (true) {
-        const result = await Promise.race([reader.read(), idle.arm()]);
-        const { done, value } = result;
-        if (done) break;
-        bytesReceived += value.length;
-        const chunkText = decoder.decode(value, { stream: true });
-        buf += chunkText;
-        // 无换行则不可能产生完整行，跳过全量 split
-        if (chunkText.indexOf('\n') !== -1) processLines();
+      try {
+        while (true) {
+          const result = await idle.read(reader);
+          const { done, value } = result;
+          if (done) break;
+          bytesReceived += value.length;
+          processLines(framer.push(value));
+        }
+      } finally {
+        idle.dispose();
       }
-      idle.dispose();
-      processLines();
+      processLines(framer.finish());
 
       if (upstreamError) {
-        sendAnthropicError(res, upstreamError.status, upstreamError.body.error.type, upstreamError.body.error.message);
+        sendAnthropicError(res, upstreamError.status, upstreamError.body.error.type, upstreamError.body.error.message, upstreamError.body.retry_after);
         return;
       }
 
-      // 上游没有正常走完 finish —— 对齐 CLI 按可重试 502 处理，不谎报成功
       {
-        const incomplete = incompleteUpstreamDetail(sawFinish, finishReason);
+        const incomplete = (abortedByUpstream)
+          ? 'upstream aborted stream'
+          : incompleteUpstreamDetail(sawFinish, finishReason);
         if (incomplete) {
+          if (!aborted && !upstreamError && attempt <= UPSTREAM_RETRY_MAX) {
+            await rewindAttempt('Upstream stream ended incomplete before first byte - retrying', { reason: incomplete });
+            continue attemptLoop;
+          }
           log('warn', 'Upstream stream incomplete', { path: '/v1/messages', reason: incomplete });
           const err = incompleteUpstreamError(incomplete);
           try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
@@ -2528,24 +2986,34 @@ async function handleMessages(req, res) {
         }
       }
 
-      // 零输出判定改为按实际内容：上游偶发不回 totalUsage 时，旧逻辑（usage?.outputTokens ?? 0 === 0）
-      // 会把有完整文本的响应误杀成 429
-      if (!fullText && !thinkingText && !toolCalls) {
+      if (!fullText && !thinkingText && !toolCalls && !(usage?.outputTokens > 0)) {
         try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
         sendAnthropicError(res, 429, 'rate_limit_error', 'Empty response from upstream (zero output tokens)', 10);
         return;
       }
 
+      if (!usage) usage = {};
+      applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
       consecutiveTimeouts = 0;
       sendJSON(res, 200, buildAnthropicResponse(model, fullText, toolCalls, finishReason, usage, thinkingText));
+      delivered = true;
     }
+
+    if (attempt > 1 && delivered) {
+      upstreamRetryStats.recovered++;
+      log('info', 'Upstream retry recovered', {
+        path: '/v1/messages', model, attempt, elapsedMs: Date.now() - startTime,
+      });
+    }
+    break attemptLoop;
   } catch (e) {
-    if (abortController.signal.aborted) {
+    if (aborted || abortController.signal.aborted) {
       log('warn', 'Request cancelled (client disconnected before CC response)', {
         path: '/v1/messages',
         model,
         messageId,
       });
+      return;
     } else if (e.message === 'STREAM_IDLE_TIMEOUT') {
       log('warn', 'Stream idle timeout', {
         path: '/v1/messages',
@@ -2558,19 +3026,35 @@ async function handleMessages(req, res) {
         lastCcEvent: lastCcEvent || '(none)',
         partialLen: fullText ? fullText.length : 0,
       });
-      try { reader?.cancel(); } catch {}
-      try { abortController.abort(); } catch {} // 打断 CC 上游
+      try { reader?.cancel().catch(() => {}); } catch {}
+      try { abortController.abort(); } catch {}
       consecutiveTimeouts++;
       const timeoutMsg = consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
         ? 'Response timeout - try reducing context length (summarize earlier messages)'
         : 'Response timeout - request timed out';
-      res.setHeader('Retry-After', '5');
-      sendAnthropicError(res, 429, 'rate_limit_error', timeoutMsg);
+      sendAnthropicError(res, 429, 'rate_limit_error', timeoutMsg, 5);
+      return;
+    } else if (!res.headersSent && !aborted && !upstreamError && !ctx?.upstreamError
+               && attempt <= UPSTREAM_RETRY_MAX && isRetryableUpstreamError(e)) {
+      await rewindAttempt('Upstream error before first byte - retrying', {
+        message: e.message,
+        cause: e.cause?.code || e.cause?.message || '(none)',
+      });
+      continue attemptLoop;
     } else {
+      const semantic = upstreamError || ctx?.upstreamError;
+      if (semantic && !res.headersSent) {
+        log('warn', 'Upstream terminated after a parsed semantic error', { message: e.message });
+        try { abortController.abort(); } catch {}
+        sendAnthropicError(res, semantic.status, semantic.body.error.type, semantic.body.error.message, semantic.body.retry_after);
+        return;
+      }
       log('error', 'Upstream error', { message: e.message });
-      try { abortController.abort(); } catch {} // 打断 CC 上游
+      try { abortController.abort(); } catch {}
       sendAnthropicError(res, 502, 'proxy_error', `Upstream error: ${e.message}`, 10);
+      return;
     }
+  }
   }
 }
 
@@ -2578,34 +3062,80 @@ async function handleMessages(req, res) {
 
 let dynamicModels = null;
 let modelsLastFetch = 0;
+// 1.88.2+ CLI 的目录刷新（createModelCatalogManager.fetchOnce）用裸 fetch、不带认证，
+// 只发 accept + if-none-match(`"<catalogVersion>"`)；304 表示版本未变、沿用当前目录。
+let catalogVersion = '';
 
-async function fetchModels(apiKey) {
+// 与 command-code@1.96.2 CLI 对齐的套餐等级顺序与分类授权表
+const ACTIVE_SUBSCRIPTION_STATUSES = new Set(['active', 'trialing', 'past_due']);
+const PLAN_TIER_RANK = {
+  'individual-go': 1,
+  'individual-go-v1': 1,
+  'individual-goat': 2,
+  'individual-pro': 3,
+  'individual-pro-v1': 3,
+  'teams-pro': 3,
+  'individual-provider': 4,
+  'individual-max': 5,
+  'individual-ultra': 6,
+};
+const PLAN_ALLOWED_CATEGORIES = {
+  'individual-go': new Set(['opensource']),
+  'individual-go-v1': new Set(['opensource']),
+  'individual-goat': new Set(['opensource']),
+  'individual-pro': new Set(['opensource', 'premium']),
+  'individual-pro-v1': new Set(['opensource', 'premium']),
+  'teams-pro': new Set(['opensource', 'premium']),
+  'individual-provider': new Set(['opensource', 'premium']),
+  'individual-max': new Set(['opensource', 'premium']),
+  'individual-ultra': new Set(['opensource', 'premium']),
+};
+
+function normalizeCatalogModel(m) {
+  return {
+    id: m.id,
+    name: m.name || m.id,
+    minimumPlan: m.minimumPlan || null,
+    category: m.category || null,
+    hidden: Boolean(m.hidden),
+  };
+}
+
+async function fetchCatalogModels(apiKey, { forceRefresh = false } = {}) {
   const now = Date.now();
-  if (dynamicModels && (now - modelsLastFetch) < CFG.modelRefreshIntervalMs) {
+  if (!forceRefresh && dynamicModels && (now - modelsLastFetch) < CFG.modelRefreshIntervalMs) {
     return dynamicModels;
   }
 
   try {
     if (!apiKey || !CFG.useProviderModels) throw new Error('Provider models disabled');
 
-    const response = await upstreamFetch(`${CFG.apiBase}/provider/v1/models`, {
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'x-cli-environment': 'production',
-        'x-command-code-version': CC_VERSION,
-      },
+    const headers = { 'accept': 'application/json' };
+    if (catalogVersion) headers['if-none-match'] = `"${catalogVersion}"`;
+    let response = await upstreamFetch(`${CFG.apiBase}/provider/v1/models?view=client`, {
+      headers,
       signal: AbortSignal.timeout(10000),
     });
 
+    if (response.status === 304) {
+      if (dynamicModels) {
+        modelsLastFetch = now;
+        return dynamicModels;
+      }
+      catalogVersion = '';
+      response = await upstreamFetch(`${CFG.apiBase}/provider/v1/models?view=client`, {
+        headers: { 'accept': 'application/json' },
+        signal: AbortSignal.timeout(10000),
+      });
+    }
+
     if (response.ok) {
       const data = await response.json();
-      if (Array.isArray(data.data)) {
-        dynamicModels = data.data.map(m => ({
-          id: m.id,
-          name: m.id,
-        }));
+      if (Array.isArray(data?.data)) {
+        if (typeof data.catalogVersion === 'string') catalogVersion = data.catalogVersion;
+        dynamicModels = data.data.map(normalizeCatalogModel);
         modelsLastFetch = now;
-        log('info', 'Fetched models from Provider API', { count: dynamicModels.length });
+        log('info', 'Fetched models from Provider API', { count: dynamicModels.length, catalogVersion: catalogVersion || null });
         return dynamicModels;
       }
     }
@@ -2614,8 +3144,122 @@ async function fetchModels(apiKey) {
     log('warn', 'Provider models fetch error, using hardcoded list', { error: e.message });
   }
 
-  // Fallback to hardcoded MODELS
-  return MODELS;
+  return dynamicModels || MODELS;
+}
+
+async function fetchPlanForKey(apiKey, { forceRefresh = false } = {}) {
+  const state = getOrCreateKeyState(apiKey);
+  const now = Date.now();
+  if (!forceRefresh && state.planCache && !state.planCache.fetchFailed
+      && (now - state.planCache.fetchedAt) < CFG.planRefreshIntervalMs) {
+    return state.planCache;
+  }
+  if (state.planFetchPromise) return state.planFetchPromise;
+
+  state.planFetchPromise = (async () => {
+    try {
+      const headers = buildCliHeaders(apiKey, { 'accept': 'application/json' });
+      let orgId = null;
+      try {
+        const whoamiRes = await upstreamFetch(`${CFG.apiBase}/v1/whoami`, {
+          headers,
+          signal: AbortSignal.timeout(8000),
+        });
+        if (whoamiRes.ok) {
+          const whoami = await whoamiRes.json().catch(() => null);
+          orgId = whoami?.org?.id || whoami?.data?.org?.id || null;
+        }
+      } catch {}
+
+      const qs = orgId ? `?orgId=${encodeURIComponent(orgId)}` : '';
+      const subRes = await upstreamFetch(`${CFG.apiBase}/v1/billing/subscriptions${qs}`, {
+        headers,
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (!subRes.ok) {
+        const errBody = await subRes.text().catch(() => '');
+        if (subRes.status === 403 && errBody.includes('upgrade_required')) {
+          maybeRefreshVersionOnUpgradeRequired();
+        }
+        log('warn', 'Billing subscription check failed, returning unfiltered models', { status: subRes.status });
+        return { fetchFailed: true, fetchedAt: Date.now() };
+      }
+
+      const subJson = await subRes.json().catch(() => null);
+      const subData = subJson?.data || null;
+      const hasActiveSub = Boolean(subData && ACTIVE_SUBSCRIPTION_STATUSES.has(subData.status));
+      const planId = hasActiveSub ? (subData.planId || null) : null;
+
+      let hasExtraCredits = false;
+      if (!hasActiveSub) {
+        try {
+          const credRes = await upstreamFetch(`${CFG.apiBase}/v1/billing/credits${qs}`, {
+            headers,
+            signal: AbortSignal.timeout(8000),
+          });
+          if (credRes.ok) {
+            const credJson = await credRes.json().catch(() => null);
+            const c = credJson?.data || {};
+            hasExtraCredits = Number(c.purchasedCredits || 0) > 0 || Number(c.freeCredits || 0) > 0;
+          }
+        } catch {}
+      }
+
+      const info = { planId, hasActiveSub, hasExtraCredits, fetchFailed: false, fetchedAt: Date.now() };
+      state.planCache = info;
+      log('info', 'Resolved account plan for model filtering', {
+        planId: planId || '(none)',
+        hasActiveSub,
+        hasExtraCredits,
+      });
+      return info;
+    } catch (e) {
+      log('warn', 'Billing plan check error, returning unfiltered models', { error: e.message });
+      return { fetchFailed: true, fetchedAt: Date.now() };
+    } finally {
+      state.planFetchPromise = null;
+    }
+  })();
+
+  return state.planFetchPromise;
+}
+
+function isFreeModelId(id) {
+  return /(?:^|[:\-])free$/i.test(String(id || ''));
+}
+
+function filterModelsForPlan(catalog, planInfo) {
+  let list = CFG.excludeHiddenModels ? catalog.filter(m => !m.hidden) : catalog;
+  if (!CFG.filterModelsByPlan || !planInfo || planInfo.fetchFailed) {
+    return list;
+  }
+  if (planInfo.hasActiveSub && planInfo.planId) {
+    const userRank = PLAN_TIER_RANK[planInfo.planId];
+    if (!userRank) return list; // 未知新套餐名不误过滤
+    const allowedCategories = PLAN_ALLOWED_CATEGORIES[planInfo.planId];
+    return list.filter(m => {
+      if (m.minimumPlan && PLAN_TIER_RANK[m.minimumPlan] !== undefined) {
+        return userRank >= PLAN_TIER_RANK[m.minimumPlan];
+      }
+      if (m.category && allowedCategories) {
+        return allowedCategories.has(m.category);
+      }
+      return true;
+    });
+  }
+  if (planInfo.hasExtraCredits) {
+    return list;
+  }
+  return list.filter(m => isFreeModelId(m.id));
+}
+
+async function fetchModels(apiKey, { forceRefresh = false } = {}) {
+  const [catalog, planInfo] = await Promise.all([
+    fetchCatalogModels(apiKey, { forceRefresh }),
+    apiKey && CFG.filterModelsByPlan ? fetchPlanForKey(apiKey, { forceRefresh }) : Promise.resolve(null),
+  ]);
+  return filterModelsForPlan(catalog, planInfo);
 }
 
 // ── OpenAI Responses API（/v1/responses）──────────────
@@ -2629,6 +3273,111 @@ function responsesTextOf(content) {
   if (!Array.isArray(content)) return '';
   return content.map(p => (p && typeof p === 'object' ? (p.text || '') : '')).join('');
 }
+
+/** `input_image` 部件（含省略 type 只带 image_url 的写法）。 */
+function isResponsesImagePart(part) {
+  return !!part && typeof part === 'object' && (part.type === 'input_image' || part.image_url !== undefined);
+}
+
+/** Responses 的图 → Chat 的 `image_url` 部件（对象形的 image_url，CC 侧读 `.url`）。 */
+function responsesImageUrl(part) {
+  const raw = part.image_url ?? part.input_image;
+  return typeof raw === 'string' ? raw : raw?.url;
+}
+
+// data URL 图片：一段文本里超过这个长度的 data URL 就当成"图"，提出来单独发；小图留在文本里
+const INLINE_IMAGE_MIN = 256 * 1024;
+// 单张 data URL 上限：再大就不要了，只留一句占位说明（既撑爆上游窗口，也撑爆内存）
+const MAX_TOOL_IMAGE_URL = 12 * 1024 * 1024;
+const DATA_URL_RE = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi;
+
+// 从一段文本里捞出体积可观的 data URL 图片，原地替换成 [image] 占位。
+// 必要性：base64 一旦被上游按**文本**分词就极其昂贵 —— 真机实测单张 2.76MB 截图 ≈ 1.92M token。
+function extractInlineImages(text) {
+  const images = [];
+  const stripped = String(text).replace(DATA_URL_RE, (url) => {
+    if (url.length < INLINE_IMAGE_MIN) return url;          // 小图留文本，别把工具输出切碎
+    if (url.length > MAX_TOOL_IMAGE_URL) return '[image omitted: too large]';
+    images.push(url);
+    return '[image]';
+  });
+  return { text: stripped, images };
+}
+
+// Responses 的 function_call_output.output 可能是字符串，也可能是内容块数组；后者能带图。
+// Codex Desktop 的截图工具就是 [{type:'input_image', image_url:'data:image/png;base64,...'}]。
+// 返回 { text, images }，images 为 data URL 字符串数组。
+function splitToolOutput(output) {
+  if (output === undefined || output === null) return { text: '', images: [] };
+  const texts = [];
+  const images = [];
+  const pushText = (raw) => {
+    const r = extractInlineImages(raw);
+    if (r.text) texts.push(r.text);
+    images.push(...r.images);
+  };
+  if (typeof output === 'string') {
+    pushText(output);
+  } else if (Array.isArray(output)) {
+    for (const part of output) {
+      if (!part) continue;
+      if (part.type === 'input_image' || part.type === 'image_url') {
+        const url = typeof part.image_url === 'string' ? part.image_url : (part.image_url && part.image_url.url) || '';
+        if (url.startsWith('data:')) {
+          if (url.length <= MAX_TOOL_IMAGE_URL) images.push(url);
+          else texts.push('[image omitted: too large]');
+        } else if (url) {
+          texts.push(`[image: ${url}]`);      // 外链图上游不认，只能留个说明
+        }
+      } else if (typeof part.text === 'string') {
+        pushText(part.text);
+      } else {
+        pushText(JSON.stringify(part));       // 未知块保持原样，与旧行为一致
+      }
+    }
+  } else {
+    pushText(JSON.stringify(output));
+  }
+  return { text: texts.filter(Boolean).join('\n'), images };
+}
+// 单条请求内"工具截图"的总字节预算。工具截图会随每一轮请求全量重传，是内存与首字延迟的
+// 头号杀手：真机实测一个 Codex 会话里 11 张截图 ≈5.5MB base64，配合 README 记录的内存放大
+// ×5.1~7.4，把 1GB 的机器打到 global OOM（node anon-rss 532MB，内核把整机拖死）。
+// 策略：从**最新**往回保留，预算内照发，超预算的老图替换成占位说明 —— 让模型知道有图被丢，
+// 而不是以为历史里本来就没图。CC_MAX_TOOL_IMAGE_MB=0 关闭该行为。
+const MAX_TOOL_IMAGE_BYTES = (() => {
+  const mb = Number.parseFloat(process.env.CC_MAX_TOOL_IMAGE_MB ?? '6');
+  return Number.isFinite(mb) && mb > 0 ? Math.round(mb * 1024 * 1024) : 0;
+})();
+
+function trimToolImages(messages) {
+  if (!MAX_TOOL_IMAGE_BYTES) return;
+  let kept = 0, dropped = 0, keptBytes = 0, droppedBytes = 0;
+  let placeholder;
+  for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex--) {
+    const { content } = messages[messageIndex];
+    if (!Array.isArray(content)) continue;
+    for (let partIndex = content.length - 1; partIndex >= 0; partIndex--) {
+      const part = content[partIndex];
+      if (!part?._toolImage) continue;
+      const length = (part.image_url?.url || '').length;
+      if (kept === 0 || keptBytes + length <= MAX_TOOL_IMAGE_BYTES) {
+        kept++;
+        keptBytes += length;
+      } else {
+        dropped++;
+        droppedBytes += length;
+        content[partIndex] = placeholder ??= Object.freeze({
+          type: 'text', text: '[older tool screenshot omitted: image budget exceeded]',
+        });
+      }
+    }
+  }
+  if (dropped) log('warn', 'Tool images trimmed to budget', {
+    total: kept + dropped, kept, dropped, keptBytes, droppedBytes, budgetBytes: MAX_TOOL_IMAGE_BYTES,
+  });
+}
+
 
 function responsesReasoningOf(item) {
   if (!item) return '';
@@ -2652,12 +3401,28 @@ function convertResponsesToChat(respReq) {
   // Responses 把 reasoning / message / function_call 拆成并列 item，
   // Chat 要求它们挂在同一条 assistant 消息上，故先累积再冲刷。
   let pending = null;
+  // 并行 tool_call 的图片必须集中放在所有 tool_result 之后：CC/Anthropic 要求
+  // tool_result 紧跟 tool_use，若图片 user 消息插在多个 tool_result 之间，会打断
+  // 配对 —— 上游报 "Tool result is missing for tool call ..."。
+  // 单个 tool_call 带图时图片本就在序列末尾，不受影响；并行多个都带图时才触发。
+  let pendingToolImages = [];
+  const flushToolImages = () => {
+    if (!pendingToolImages.length) return;
+    messages.push({
+      role: 'user',
+      content: [
+        { type: 'text', text: '[images returned by tool calls]' },
+        ...pendingToolImages,
+      ],
+    });
+    pendingToolImages = [];
+  };
   const ensurePending = () => (pending = pending || { role: 'assistant', content: null, tool_calls: [] });
   const flushPending = () => {
     if (!pending) return;
     if (!pending.tool_calls.length) delete pending.tool_calls;
     if (!pending.reasoning_content) delete pending.reasoning_content;
-    if (pending.content === null && !pending.tool_calls) { pending = null; return; }
+    if (pending.content === null && !pending.tool_calls && !pending.reasoning_content) { pending = null; return; }
     messages.push(pending);
     pending = null;
   };
@@ -2668,25 +3433,40 @@ function convertResponsesToChat(respReq) {
   } else if (Array.isArray(input)) {
     for (const item of input) {
       if (!item || typeof item !== 'object') continue;
+      const _itemType = item.type ?? (item.role ? 'message' : undefined);
+      // 非 function_call_output 的 item 打断了 tool_result 序列，先把累积的图片 flush
+      if (_itemType !== 'function_call_output') flushToolImages();
       // OpenAI 规范里 input 数组的联合类型第一个成员是 EasyInputMessage，它的
       // required 只有 role 与 content —— type 是可选的（官方文档与 SDK 示例普遍写作
       // { role: 'user', content: 'hi' }）。item.type 为 undefined 但有 role 时按
       // message 处理，否则这类 item 会落进 default 被丢弃：全部省略时只剩
       // "input is required" 的误导性报错；混合形态时更糟 —— 校验能过，用户在
       // HTTP 200 下静默丢消息。这里只在 type 缺失时兜底，带 type 的 item 判定不变。
-      switch (item.type ?? (item.role ? 'message' : undefined)) {
+      switch (_itemType) {
         case 'reasoning': {
           const t = responsesReasoningOf(item);
-          if (t) ensurePending().reasoning_content = t;
+          if (t) {
+            const assistant = ensurePending();
+            assistant.reasoning_content = (assistant.reasoning_content || '') + t;
+          }
           break;
         }
         case 'message': {
           const text = responsesTextOf(item.content);
           if (item.role === 'assistant') {
+            // assistant 消息上的图没有落点：Chat 的 assistant 内容只有文本槽
+            if (pending?.content != null) flushPending();
             if (text) ensurePending().content = text;
           } else if (item.role === 'system' || item.role === 'developer') {
             flushPending();
             messages.push({ role: 'system', content: text });
+          } else if (Array.isArray(item.content) && item.content.some(isResponsesImagePart)) {
+            flushPending();
+            const content = item.content.flatMap(part => {
+              if (isResponsesImagePart(part)) return [{ type: 'image_url', image_url: { url: responsesImageUrl(part) } }];
+              return part?.text ? [{ type: 'text', text: part.text }] : [];
+            });
+            messages.push({ role: 'user', content });
           } else {
             flushPending();
             messages.push({ role: 'user', content: text });
@@ -2703,11 +3483,23 @@ function convertResponsesToChat(respReq) {
         }
         case 'function_call_output': {
           flushPending();
-          messages.push({
-            role: 'tool',
-            tool_call_id: item.call_id || '',
-            content: typeof item.output === 'string' ? item.output : JSON.stringify(item.output === undefined ? '' : item.output),
-          });
+          // 工具结果里可能带图（Codex Desktop 截图工具即 output=[{type:'input_image', image_url:'data:image/png;base64,...'}]）。
+          // 绝不能 JSON.stringify 成文本送上游：base64 会按文本分词，真机实测单张 2.76MB 截图 ≈ 1.92M token，
+          // 直接撞穿模型 1M 窗口（"maximum context length is 1048576 tokens ... 1922800 in the messages"）。
+          // 官方 CLI 的排布是：tool-result 只放文本，图片提出来放进紧跟其后的一条 user 消息
+          // （见 command-code@1.66.0 dist/cli.mjs 的 convertUserMessage / tool_result 分支）。
+          const { text, images } = splitToolOutput(item.output);
+          messages.push({ role: 'tool', tool_call_id: item.call_id || '', content: text });
+          if (images.length) {
+            log('info', 'Deferred tool-output images (batched after tool results)', {
+              call_id: item.call_id, count: images.length, bytes: images.reduce((a, u) => a + u.length, 0),
+            });
+            // 不立即 push：并行 tool_call 的图片统一累积，由 flushToolImages() 放到所有
+            // tool_result 之后。content 走 image_url 形态，交给 buildCcRequest 的 user 图片分支转换。
+            pendingToolImages.push(
+              ...images.map(url => ({ type: 'image_url', image_url: { url }, _toolImage: true })),
+            );
+          }
           break;
         }
         default: {
@@ -2718,6 +3510,10 @@ function convertResponsesToChat(respReq) {
     }
   }
   flushPending();
+  flushToolImages();
+
+  // 统一裁剪工具截图（此时所有 item 都已转成 chat 形态，按顺序处理最直观）
+  trimToolImages(messages);
 
   let tools;
   if (Array.isArray(respReq.tools) && respReq.tools.length) {
@@ -2735,7 +3531,11 @@ function convertResponsesToChat(respReq) {
   let toolChoice;
   const tc = respReq.tool_choice;
   if (typeof tc === 'string') toolChoice = tc;
-  else if (tc && typeof tc === 'object' && tc.name) toolChoice = { type: 'function', function: { name: tc.name } };
+  else if (tc && typeof tc === 'object') {
+    if (tc.name) toolChoice = { type: 'function', function: { name: tc.name } };
+    else if (tc.function?.name) toolChoice = { type: 'function', function: { name: tc.function.name } };
+    else if (tc.type) toolChoice = tc.type;
+  }
 
   const out = { model: respReq.model, messages, stream: respReq.stream === true };
   if (tools) out.tools = tools;
@@ -2744,6 +3544,7 @@ function convertResponsesToChat(respReq) {
   if (respReq.temperature !== undefined) out.temperature = respReq.temperature;
   if (respReq.top_p !== undefined) out.top_p = respReq.top_p;
   if (respReq.parallel_tool_calls !== undefined) out.parallel_tool_calls = respReq.parallel_tool_calls;
+  if (respReq.prompt_cache_key) out.prompt_cache_key = respReq.prompt_cache_key;
   const eff = respReq.reasoning && typeof respReq.reasoning === 'object' ? respReq.reasoning.effort : undefined;
   if (eff) out.reasoning_effort = eff;
   return out;
@@ -2829,8 +3630,8 @@ function buildResponsesObject(responseId, model, created, fullText, thinkingText
   };
 }
 
-function sendResponsesError(res, status, type, message, retryAfter) {
-  const body = { error: { message, type, code: null, param: null } };
+function sendResponsesError(res, status, type, message, retryAfter, code = null) {
+  const body = { error: { message, type, code, param: null } };
   if (retryAfter !== undefined) body.retry_after = retryAfter;
   sendJSON(res, status, body);
 }
@@ -2848,6 +3649,8 @@ function createResponsesSseTranslator(model, responseId, created) {
   let finishReason = null;
   // 是否见过完成信号（见 incompleteUpstreamDetail 的口径说明）
   let sawFinish = false;
+  let abortedByUpstream = false;
+  let capturedCacheWriteTokens = null;
 
   const baseResponse = (status, output) => ({
     id: responseId, object: 'response', created_at: created, status,
@@ -2918,14 +3721,20 @@ function createResponsesSseTranslator(model, responseId, created) {
     inputTokens: 0,
     outputTokens: 0,
     cachedInputTokens: 0,
+    // 提前发 created/in_progress（不带内容）：上游是 reasoning 模型，大 prompt 首字可能要十几秒，
+    // 这期间一个字节都不出网就会被中间层（实测 EdgeOne 源站 ~15s）或客户端首字节超时掐掉
+    start: startResponse,
     get started() { return createdSent; },
+    // 是否真的产出过 output item（开过 item 或收尾过 item 都算）。
+    // #54 之后 created/in_progress 在收到 200 时就先行发出，started 恒为 true，
+    // 零输出防护不能再拿它当判据 —— 只能看「有没有实际内容」。
+    get hasOutput() { return outputIndex > 0 || doneItems.length > 0; },
     get stopReason() { return finishReason; },
     parseLine(line) {
       const trimmed = line.trim();
       if (!trimmed || trimmed === '[DONE]' || trimmed.startsWith(':')) return null;
-      let event;
-      try { event = JSON.parse(trimmed); } catch { return null; }
-      if (!event.type) return null;
+      if (this.upstreamError) return null;
+      const event = parseUpstreamRecord(trimmed);
       this.lastCcEvent = event.type;
       const out = [];
 
@@ -2963,7 +3772,7 @@ function createResponsesSseTranslator(model, responseId, created) {
         case 'tool-call': {
           if (!createdSent) out.push.apply(out, startResponse());
           const callId = event.toolCallId || newResponsesId('call_');
-          const args = typeof event.input === 'string' ? event.input : JSON.stringify(event.input || {});
+          const args = extractToolCallArgs(event);
           out.push.apply(out, openItem('function_call', {
             type: 'function_call', id: newResponsesId('fc_'), call_id: callId,
             name: event.toolName || '', arguments: '', status: 'in_progress',
@@ -2973,13 +3782,15 @@ function createResponsesSseTranslator(model, responseId, created) {
           break;
         }
 
+        case 'finish-step':
         case 'finish': {
           sawFinish = true;
           // 必须归一化：截断类不止 'length'（还有 max_output_tokens /
           // model_context_window_exceeded），原来直接比对原始值会漏判成 completed。
-          finishReason = event.finishReason ? mapFinishReason(event.finishReason) : null;
+          if (event.finishReason) finishReason = mapFinishReason(event.finishReason);
           const u = event.totalUsage || event.usage || null;
           if (u) {
+            applyCapturedCacheWriteTokens(u, capturedCacheWriteTokens);
             normalizeUsage(u);
             usage = u;
             this.inputTokens = u.inputTokens || 0;
@@ -2991,6 +3802,23 @@ function createResponsesSseTranslator(model, responseId, created) {
 
         case 'error': {
           this.upstreamError = mapCcEventError(event);
+          log('warn', 'CC stream error', {
+            path: '/v1/responses',
+            message: this.upstreamError.body.error.message,
+            upstreamStatus: this.upstreamError.reportedStatus,
+            code: this.upstreamError.code,
+            mappedTo: this.upstreamError.status,
+          });
+          break;
+        }
+
+        case 'abort':
+          abortedByUpstream = true;
+          break;
+
+        case 'cache-write-tokens': {
+          const cw = readCapturedCacheWriteTokens(event);
+          if (cw !== null) capturedCacheWriteTokens = cw;
           break;
         }
 
@@ -2998,12 +3826,12 @@ function createResponsesSseTranslator(model, responseId, created) {
       }
       return out.length ? out : null;
     },
+    incompleteDetail() {
+      return abortedByUpstream ? 'upstream aborted stream' : incompleteUpstreamDetail(sawFinish, finishReason);
+    },
     finish() {
-      if (!createdSent) return [];
-      const out = closeItem();
-      // 上游没有正常走完 finish —— 不能报 response.completed（那是把截断谎报成完整）。
-      // 对齐 CLI：按可重试的 upstream_error 处理。
-      const incomplete = incompleteUpstreamDetail(sawFinish, finishReason);
+      const out = createdSent ? closeItem() : startResponse();
+      const incomplete = this.incompleteDetail();
       if (incomplete) {
         log('warn', 'Upstream stream incomplete', { path: '/v1/responses', reason: incomplete });
         out.push(sse('response.failed', {
@@ -3027,11 +3855,11 @@ function createResponsesSseTranslator(model, responseId, created) {
       }));
       return out;
     },
-    fail(message) {
+    fail(message, code = 'upstream_error') {
       if (!createdSent) return [];
       return [sse('response.failed', {
         response: Object.assign(baseResponse('failed'), {
-          error: { code: 'upstream_error', message: message || 'Upstream error' },
+          error: { code: code || 'upstream_error', message: message || 'Upstream error' },
         }),
       })];
     },
@@ -3051,6 +3879,11 @@ async function handleResponses(req, res) {
     return;
   }
 
+  if (!respReq || typeof respReq !== 'object' || Array.isArray(respReq)) {
+    sendResponsesError(res, 400, 'invalid_request_error', 'Request body must be a JSON object');
+    return;
+  }
+
   if (respReq.previous_response_id) {
     sendResponsesError(res, 400, 'invalid_request_error',
       'previous_response_id is not supported (this proxy is stateless); send the full input each turn');
@@ -3064,8 +3897,19 @@ async function handleResponses(req, res) {
     return;
   }
 
+  if (Array.isArray(respReq.input) && respReq.input.some(item => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return true;
+    return Array.isArray(item.content) && item.content.some(part => {
+      if (!isResponsesImagePart(part)) return false;
+      const url = responsesImageUrl(part);
+      return ['assistant', 'developer', 'system'].includes(item.role) || typeof url !== 'string' || !url.trim();
+    });
+  })) {
+    sendResponsesError(res, 400, 'invalid_request_error', 'Invalid input item or unsupported image part');
+    return;
+  }
   let chatReq = convertResponsesToChat(respReq);
-  if (!chatReq.messages.length) {
+  if (!chatReq.messages.some(message => message.role !== 'system')) {
     sendResponsesError(res, 400, 'invalid_request_error', 'input is required');
     return;
   }
@@ -3085,15 +3929,36 @@ async function handleResponses(req, res) {
   };
   const ccBody = buildCcRequest(chatReq);
   const promptCacheKey = chatReq.prompt_cache_key;
+  // respReq 是 Codex/客户端送来的完整会话，比 chatReq 还大一份，及时释放避免内存驻留
   chatReq = null;
+  respReq = null;
 
-  const abortController = new AbortController();
+  let abortController = new AbortController();
   let aborted = false;
   const startTime = Date.now();
   let bytesReceived = 0;
   let lastCcEvent = '';
   let reader = null;
   let translator = null;
+  let attempt = 0;
+  let upstreamError = null;
+  let delivered = false;
+  let started = false;
+
+  const rewindAttempt = async (message, fields) => {
+    try { reader?.cancel().catch(() => {}); } catch {}
+    try { abortController.abort(); } catch {}
+    upstreamRetryStats.rewinds++;
+    log('warn', message, {
+      path: '/v1/responses',
+      model,
+      attempt,
+      maxAttempts: UPSTREAM_RETRY_MAX + 1,
+      elapsedMs: Date.now() - startTime,
+      ...fields,
+    });
+    await sleep(UPSTREAM_RETRY_BASE_MS * attempt);
+  };
 
   res.on('close', () => {
     if (res.writableEnded) return;
@@ -3105,55 +3970,56 @@ async function handleResponses(req, res) {
     if (!abortController.signal.aborted) { try { abortController.abort(); } catch (e2) {} }
   });
 
+  attemptLoop: for (attempt = 1; attempt <= UPSTREAM_RETRY_MAX + 1; attempt++) {
+  if (attempt > 1 && aborted) {
+    log('info', 'Upstream retry abandoned (client disconnected during backoff)', {
+      path: '/v1/responses', model, attempt, elapsedMs: Date.now() - startTime,
+    });
+    return;
+  }
+  abortController = new AbortController();
+  bytesReceived = 0; lastCcEvent = '';
+  reader = null; translator = null; upstreamError = null; delivered = false; started = false;
+
   try {
-    await ensureInitialized(apiKey, abortController.signal);
     const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal, promptCacheKey);
 
     if (!ccResponse.ok) {
       const errorText = await ccResponse.text().catch(() => '');
       const mapped = mapCcError(ccResponse.status, errorText);
-      log('error', 'CC API error', { status: ccResponse.status, path: '/v1/responses', code: mapped.code, body: summarizeUpstreamError(errorText) });
-      sendResponsesError(res, mapped.status, mapped.body.error.type, mapped.body.error.message, mapped.body.retry_after);
+      log('error', 'CC API error', { status: ccResponse.status, path: '/v1/responses', code: mapped.code, ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}), body: summarizeUpstreamError(errorText) });
+      sendResponsesError(res, mapped.status, mapped.body.error.type, mapped.body.error.message, mapped.body.retry_after, mapped.code);
       return;
     }
 
     if (stream) {
       translator = createResponsesSseTranslator(model, responseId, created);
-      let buffer = '';
-      let started = false;
-      const decoder = new TextDecoder();
+      const framer = createNdjsonFramer();
       reader = ccResponse.body.getReader();
       const idle = createIdleWatchdog(STREAM_IDLE_TIMEOUT_MS);
-      const SSE_HEADERS = {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-        'X-Accel-Buffering': 'no',
-      };
       const writeEvents = async (evts) => {
         if (!started) { res.writeHead(200, SSE_HEADERS); started = true; }
         for (const e2 of evts) res.write(e2);
         await waitDrain(res);
       };
 
+      await writeEvents(translator.start());
+
+      const heartbeat = setInterval(() => {
+        if (aborted || !started || res.writableEnded || res.writableNeedDrain) return;
+        try { res.write(': keepalive\n\n'); } catch (e2) {}
+      }, 5000);
+
       try {
         while (true) {
-          const result = await Promise.race([reader.read(), idle.arm()]);
+          const result = await idle.read(reader);
           const done = result.done;
           const value = result.value;
           if (done) break;
           if (aborted || res.destroyed) break;
           bytesReceived += value.length;
 
-          const chunkText = decoder.decode(value, { stream: true });
-          buffer += chunkText;
-          let lines = [];
-          if (chunkText.indexOf('\n') !== -1) {
-            lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-          }
-
-          for (const line of lines) {
+          for (const line of framer.push(value)) {
             const evts = translator.parseLine(line);
             if (evts) await writeEvents(evts);
             if (translator.lastCcEvent) lastCcEvent = translator.lastCcEvent;
@@ -3161,45 +4027,57 @@ async function handleResponses(req, res) {
         }
 
         if (!aborted) {
-          if (buffer.trim()) {
-            const evts = translator.parseLine(buffer);
+          for (const line of framer.finish()) {
+            const evts = translator.parseLine(line);
             if (evts) await writeEvents(evts);
           }
           if (translator.upstreamError) {
             if (!started) {
               sendResponsesError(res, translator.upstreamError.status,
                 translator.upstreamError.body.error.type, translator.upstreamError.body.error.message,
-                translator.upstreamError.body.retry_after);
+                translator.upstreamError.body.retry_after, translator.upstreamError.code);
               return;
             }
-            const failed = translator.fail(translator.upstreamError.body.error.message);
+            const failed = translator.fail(translator.upstreamError.body.error.message, translator.upstreamError.code);
             if (failed.length) await writeEvents(failed);
-          } else if (translator.outputTokens === 0 && !translator.started) {
+          } else if (!started && translator.incompleteDetail()) {
+            const failure = incompleteUpstreamError(translator.incompleteDetail());
+            sendResponsesError(res, failure.status, failure.body.error.type, failure.body.error.message, failure.retry_after);
+            return;
+          } else if (translator.outputTokens === 0 && !translator.hasOutput) {
             try { if (!abortController.signal.aborted) abortController.abort(); } catch (e2) {}
-            sendResponsesError(res, 429, 'rate_limit_error',
-              'Empty response from upstream (zero output tokens)', 10);
+            if (!started) {
+              sendResponsesError(res, 429, 'rate_limit_error',
+                'Empty response from upstream (zero output tokens)', 10);
+              return;
+            }
+            const failed = translator.fail('Empty response from upstream (zero output tokens)');
+            if (failed.length) await writeEvents(failed);
+            if (!res.writableEnded) res.end();
             return;
           } else {
+            consecutiveTimeouts = 0;
             if (!started) { res.writeHead(200, SSE_HEADERS); started = true; }
             for (const e2 of translator.finish()) res.write(e2);
+            delivered = true;
           }
-          consecutiveTimeouts = 0;
         }
       } catch (e) {
         if (aborted) {
-          try { reader.cancel(); } catch (e2) {}
+          try { reader.cancel().catch(() => {}); } catch (e2) {}
         } else if (e.message === 'STREAM_IDLE_TIMEOUT') {
           log('warn', 'Stream idle timeout', {
             path: '/v1/responses', model, streaming: true, timeoutMs: STREAM_IDLE_TIMEOUT_MS,
             elapsedMs: Date.now() - startTime, bytesReceived, lastCcEvent: lastCcEvent || '(none)',
           });
+          try { reader.cancel().catch(() => {}); } catch (e2) {}
+          try { abortController.abort(); } catch (e2) {}
           consecutiveTimeouts++;
           const timeoutMsg = consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
             ? 'Response timeout - try reducing context length (summarize earlier messages)'
             : 'Response timeout - request timed out';
           if (!started) { sendResponsesError(res, 429, 'rate_limit_error', timeoutMsg, 5); return; }
           if (!res.writableEnded) {
-            // end() 而不是 destroy()：理由见 handleChatCompletions 流式超时分支
             try { res.end(translator.errorEvent(timeoutMsg)); } catch (e2) {}
           }
         } else {
@@ -3214,6 +4092,7 @@ async function handleResponses(req, res) {
           }
         }
       } finally {
+        clearInterval(heartbeat);
         idle.dispose();
       }
 
@@ -3223,24 +4102,22 @@ async function handleResponses(req, res) {
       let fullText = '';
       let thinkingText = '';
       let usage = null;
+      let capturedCacheWriteTokens = null;
       let finishReason = 'stop';
       let sawFinish = false;
-      let upstreamError = null;
+      let abortedByUpstream = false;
       const toolCalls = [];
       reader = ccResponse.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
+      const framer = createNdjsonFramer();
 
-      const processLines = () => {
-        const lines = buf.split('\n');
-        buf = lines.pop() || '';
+      const processLines = lines => {
         for (const line of lines) {
           const trimmed = line.trim();
           if (!trimmed || trimmed === '[DONE]' || trimmed.startsWith(':')) continue;
-          let event;
-          try { event = JSON.parse(trimmed); } catch (e2) { continue; }
+          if (upstreamError) return;
+          const event = parseUpstreamRecord(trimmed);
           switch (event.type) {
-            case 'text-delta': lastCcEvent = event.type; fullText += event.text || ''; break;
+            case 'text-delta': lastCcEvent = event.type; fullText += event.text || event.delta || ''; break;
             case 'reasoning-delta': lastCcEvent = event.type; thinkingText += event.text || ''; break;
             case 'tool-call': {
               lastCcEvent = event.type;
@@ -3249,7 +4126,7 @@ async function handleResponses(req, res) {
                 type: 'function',
                 function: {
                   name: event.toolName || '',
-                  arguments: typeof event.input === 'string' ? event.input : JSON.stringify(event.input || {}),
+                  arguments: extractToolCallArgs(event),
                 },
               });
               break;
@@ -3258,30 +4135,33 @@ async function handleResponses(req, res) {
             case 'finish':
               lastCcEvent = event.type;
               sawFinish = true;
-              finishReason = mapFinishReason(event.finishReason || 'stop');
+              if (event.finishReason) finishReason = mapFinishReason(event.finishReason);
               if (event.totalUsage || event.usage) usage = event.totalUsage || event.usage;
               break;
             case 'error':
               lastCcEvent = event.type;
               upstreamError = mapCcEventError(event);
               log('warn', 'CC stream error (non-stream)', {
-                message: event.error ? event.error.message : event.message,
+                message: upstreamError.body.error.message,
                 upstreamStatus: upstreamError.reportedStatus,
                 upstreamRetryable: event.error?.isRetryable,
                 code: upstreamError.code,
                 mappedTo: upstreamError.status,
               });
               break;
-            // 无内容的事件：与流式翻译器以及另两条非流式路径保持一致。
-            // 这条路径原先**没有静默列表**，于是上游每个响应都会发的一串无内容事件
-            //（text-start / text-end / start / start-step / reasoning-start / reasoning-end /
-            //  provider-metadata / tool-input-* / tool-error）全部掉进 default 打成
-            // 'Unknown CC event type'，线上刷屏、把真正的错误淹掉。
+            case 'abort':
+              lastCcEvent = event.type;
+              abortedByUpstream = true;
+              break;
+            case 'cache-write-tokens': {
+              const cw = readCapturedCacheWriteTokens(event);
+              if (cw !== null) capturedCacheWriteTokens = cw;
+              break;
+            }
             case 'text-start': case 'text-end': case 'start': case 'start-step':
-            case 'reasoning-start': case 'reasoning-end': case 'finish-step':
+            case 'reasoning-start': case 'reasoning-end':
             case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
-            case 'tool-error':
-              // Silent - no user-visible content
+            case 'tool-error': case 'tool-result':
               break;
             default:
               log('warn', 'Unknown CC event type', { type: event.type });
@@ -3291,29 +4171,35 @@ async function handleResponses(req, res) {
       };
 
       const idle = createIdleWatchdog(NONSTREAM_IDLE_TIMEOUT_MS);
-      while (true) {
-        const result = await Promise.race([reader.read(), idle.arm()]);
-        const done = result.done;
-        const value = result.value;
-        if (done) break;
-        bytesReceived += value.length;
-        const chunkText = decoder.decode(value, { stream: true });
-        buf += chunkText;
-        if (chunkText.indexOf('\n') !== -1) processLines();
+      try {
+        while (true) {
+          const result = await idle.read(reader);
+          const done = result.done;
+          const value = result.value;
+          if (done) break;
+          bytesReceived += value.length;
+          processLines(framer.push(value));
+        }
+      } finally {
+        idle.dispose();
       }
-      idle.dispose();
-      processLines();
+      processLines(framer.finish());
 
       if (upstreamError) {
         sendResponsesError(res, upstreamError.status, upstreamError.body.error.type,
-          upstreamError.body.error.message, upstreamError.body.retry_after);
+          upstreamError.body.error.message, upstreamError.body.retry_after, upstreamError.code);
         return;
       }
 
-      // 上游没有正常走完 finish —— 对齐 CLI 按可重试 502 处理，不谎报成功
       {
-        const incomplete = incompleteUpstreamDetail(sawFinish, finishReason);
+        const incomplete = (abortedByUpstream)
+          ? 'upstream aborted stream'
+          : incompleteUpstreamDetail(sawFinish, finishReason);
         if (incomplete) {
+          if (!aborted && !upstreamError && attempt <= UPSTREAM_RETRY_MAX) {
+            await rewindAttempt('Upstream stream ended incomplete before first byte - retrying', { reason: incomplete });
+            continue attemptLoop;
+          }
           log('warn', 'Upstream stream incomplete', { path: '/v1/responses', reason: incomplete });
           const err = incompleteUpstreamError(incomplete);
           try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
@@ -3322,47 +4208,99 @@ async function handleResponses(req, res) {
         }
       }
 
-      if (!fullText && !thinkingText && !toolCalls.length) {
+      if (!fullText && !thinkingText && !toolCalls.length && !(usage?.outputTokens > 0)) {
         try { if (!abortController.signal.aborted) abortController.abort(); } catch (e2) {}
         sendResponsesError(res, 429, 'rate_limit_error',
           'Empty response from upstream (zero output tokens)', 10);
         return;
       }
 
+      if (!usage) usage = {};
+      applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
       consecutiveTimeouts = 0;
       echoOpts.finishReason = finishReason;
       sendJSON(res, 200, buildResponsesObject(
         responseId, model, created, fullText, thinkingText, toolCalls, usage, echoOpts));
+      delivered = true;
     }
+
+    if (attempt > 1 && delivered) {
+      upstreamRetryStats.recovered++;
+      log('info', 'Upstream retry recovered', {
+        path: '/v1/responses', model, attempt, elapsedMs: Date.now() - startTime,
+      });
+    }
+    break attemptLoop;
   } catch (e) {
-    if (e.name === 'AbortError' || e.code === 'ABORT_ERR') return;
-    log('error', 'Responses handler error', { message: e.message });
-    if (!res.headersSent) {
-      sendResponsesError(res, 502, 'proxy_error', 'Upstream error: ' + e.message, 10);
-    } else if (!res.writableEnded) {
-      try { res.write(translator ? translator.errorEvent(e.message) : ''); } catch (e2) {}
-      try { res.end(); } catch (e2) {}
+    if (aborted || abortController.signal.aborted || e.name === 'AbortError' || e.code === 'ABORT_ERR') {
+      log('warn', 'Request cancelled (client disconnected before CC response)', {
+        path: '/v1/responses', model, responseId,
+      });
+      return;
+    } else if (e.message === 'STREAM_IDLE_TIMEOUT') {
+      log('warn', 'Stream idle timeout', {
+        path: '/v1/responses', model, streaming: false, timeoutMs: NONSTREAM_IDLE_TIMEOUT_MS,
+        elapsedMs: Date.now() - startTime, bytesReceived, lastCcEvent: lastCcEvent || '(none)',
+      });
+      try { reader?.cancel().catch(() => {}); } catch (e2) {}
+      try { abortController.abort(); } catch (e2) {}
+      consecutiveTimeouts++;
+      const timeoutMsg = consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
+        ? 'Response timeout - try reducing context length (summarize earlier messages)'
+        : 'Response timeout - request timed out';
+      sendResponsesError(res, 429, 'rate_limit_error', timeoutMsg, 5);
+      return;
+    } else if (!res.headersSent && !aborted && !upstreamError && !translator?.upstreamError
+               && attempt <= UPSTREAM_RETRY_MAX && isRetryableUpstreamError(e)) {
+      await rewindAttempt('Upstream error before first byte - retrying', {
+        message: e.message,
+        cause: e.cause?.code || e.cause?.message || '(none)',
+      });
+      continue attemptLoop;
+    } else {
+      const semantic = upstreamError || translator?.upstreamError;
+      if (semantic && !res.headersSent) {
+        log('warn', 'Upstream terminated after a parsed semantic error', { message: e.message });
+        try { abortController.abort(); } catch (e2) {}
+        sendResponsesError(res, semantic.status, semantic.body.error.type, semantic.body.error.message, semantic.body.retry_after, semantic.code);
+        return;
+      }
+      log('error', 'Responses handler error', { message: e.message });
+      try { abortController.abort(); } catch (e2) {}
+      if (!res.headersSent) {
+        sendResponsesError(res, 502, 'proxy_error', 'Upstream error: ' + e.message, 10);
+      } else if (!res.writableEnded) {
+        try { res.write(translator ? translator.errorEvent(e.message) : ''); } catch (e2) {}
+        try { res.end(); } catch (e2) {}
+      }
+      return;
     }
+  }
   }
 }
 
-async function handleModels(req, res) {
+async function handleModels(req, res, url) {
   const apiKey = getApiKey(req.headers);
-  const models = await fetchModels(apiKey);
+  const refreshParam = url.searchParams.get('refresh');
+  const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+  const models = await fetchModels(apiKey, { forceRefresh });
   const now = nowUnix();
   sendJSON(res, 200, {
     object: 'list',
     data: models.map(m => ({
       id: m.id,
+      name: m.name || m.id,
       object: 'model',
       created: now,
       owned_by: 'command-code',
+      ...(m.minimumPlan ? { minimum_plan: m.minimumPlan } : {}),
+      ...(m.category ? { category: m.category } : {}),
     })),
   });
 }
 
 function handleHealth(req, res) {
-  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.writeHead(200, { 'Content-Type': 'text/plain', 'X-Proxy-Pid': String(process.pid) });
   res.end('OK');
 }
 
@@ -3379,8 +4317,14 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const host = req.headers.host || 'localhost';
-  const url = new URL(req.url, `http://${host}`);
+  let url;
+  try {
+    const host = req.headers.host || 'localhost';
+    url = new URL(req.url || '/', `http://${host}`);
+  } catch {
+    sendJSON(res, 400, { error: { message: 'Invalid request URL', type: 'invalid_request_error' } });
+    return;
+  }
 
   // 在途上限准入。/health 与 / 例外：探活与编排器不该因业务繁忙而收 503。
   const isLiveness = url.pathname === '/health' || url.pathname === '/';
@@ -3416,7 +4360,7 @@ const server = http.createServer(async (req, res) => {
     } else if (url.pathname === '/v1/responses' && req.method === 'POST') {
       await handleResponses(req, res);
     } else if (url.pathname === '/v1/models' && req.method === 'GET') {
-      await handleModels(req, res);
+      await handleModels(req, res, url);
     } else if (url.pathname === '/health' || url.pathname === '/') {
       handleHealth(req, res);
     } else {
@@ -3432,6 +4376,9 @@ process.on('unhandledRejection', (reason) => {
   if (reason?.name === 'AbortError' || reason?.code === 'ABORT_ERR') {
     // 客户端断连触发的 abort — 预期行为，静默处理
     log('info', 'Aborted request cleaned up');
+  } else if (isRetryableUpstreamError(reason)) {
+    // 上游传输层闪断造成的异步 rejection（如 socket terminated），已被重试机制或上层吸收
+    log('info', 'Upstream socket terminated asynchronously (handled)');
   } else {
     log('error', 'Unhandled rejection', { message: reason?.message || String(reason), stack: reason?.stack?.split('\n')[0] });
   }
@@ -3461,15 +4408,21 @@ server.listen(CFG.port, CFG.host, () => {
     url: `http://${CFG.host}:${CFG.port}`,
     api: CFG.apiBase,
     models: MODELS.length,
-    session: '12h + 1h jitter, per API key',
-    zdr: CFG.zdr ? 'enabled (x-cmd-zdr: 1 on generation/init requests)' : 'off (CMD_ZDR=1 or per-request x-cmd-zdr: 1 to enable)',
-    emptySystemPlaceholder: CFG.emptySystemPlaceholder ? 'on (space placeholder for requests without system prompt, issue #17)' : 'off',
+    ccVersion: CC_VERSION,
+    session: 'content-derived x-session-id',
+    zdr: CFG.zdr ? 'enabled (x-cmd-zdr: 1 on generation requests)' : 'off (CMD_ZDR=1 or per-request x-cmd-zdr: 1 to enable)',
+    emptySystemPlaceholder: CFG.emptySystemPlaceholder ? 'on (\'.\' placeholder for requests without system prompt, issue #17)' : 'off',
+    filterModelsByPlan: CFG.filterModelsByPlan,
     logFile: CFG.logFile || '(console only)',
     clientDrainTimeout: CLIENT_DRAIN_TIMEOUT_MS > 0 ? `${CLIENT_DRAIN_TIMEOUT_MS}ms` : 'disabled',
     keepAliveTimeout: `${KEEPALIVE_TIMEOUT_MS}ms (反代侧 keepalive_timeout 必须小于它)`,
     idleTimeouts: `stream ${STREAM_IDLE_TIMEOUT_MS}ms / nonstream ${NONSTREAM_IDLE_TIMEOUT_MS}ms`,
     maxInflight: MAX_INFLIGHT > 0 ? `${MAX_INFLIGHT} (global, /health exempt)` : 'unlimited (CC_MAX_INFLIGHT=0)',
     upstreamProxy: redactProxyUrl(UPSTREAM_PROXY),
+    upstreamRetry: UPSTREAM_RETRY_MAX > 0
+      ? `${UPSTREAM_RETRY_MAX} retries, base ${UPSTREAM_RETRY_BASE_MS}ms (only before first byte)`
+      : 'disabled (CC_UPSTREAM_RETRY_MAX=0)',
+    telemetry: 'disabled',
   });
   if (CLIENT_DRAIN_TIMEOUT_MS > 0) {
     log('info', 'Client drain timeout enabled', { timeoutMs: CLIENT_DRAIN_TIMEOUT_MS });

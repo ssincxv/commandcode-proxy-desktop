@@ -1,5 +1,14 @@
 import { chineseError } from './errors.mjs';
 import { ModelContextMenu } from './model-context-menu.mjs';
+
+export function modelGapTarget(cards,x,y,columnGap,rowGap){
+ for(const card of cards){
+  const {left,right,top,bottom}=card.getBoundingClientRect();
+  if(x>=left-columnGap/2 && x<=right+columnGap/2 && y>=top-rowGap/2 && y<=bottom+rowGap/2)return card;
+ }
+ return null;
+}
+
 export class ModelLibrary {
  constructor(api,notice){
   this.api=api;this.notice=notice;this.list=document.getElementById('model-list');this.button=document.getElementById('speed-test');this.selected=new Set();this.running=false;
@@ -11,8 +20,12 @@ export class ModelLibrary {
    if(e.button!==0)return;
    if(inModelPage(e.target))window.getSelection()?.removeAllRanges();
    if(e.target.closest('#speed-test, #model-context-menu'))return;
-   const card=e.target.closest('.model-item');
    if(!inModelPage(e.target)||e.target.closest('button,input,select,a')){this.clear();return}
+   let card=e.target.closest('.model-item');
+   if(!card && e.target===this.list && this.list.children.length){
+    const {columnGap,rowGap}=getComputedStyle(this.list);
+    card=modelGapTarget(this.list.children,e.clientX,e.clientY,parseFloat(columnGap)||0,parseFloat(rowGap)||0);
+   }
    e.preventDefault();this.end();
    const base=new Set(this.selected);
    if(card)this.toggle(card);else this.clear();
@@ -44,13 +57,15 @@ export class ModelLibrary {
  }
  tick(){if(!this.drag)return;const {y,active}=this.drag;const delta=active?(y>innerHeight-45?12:y<45?-12:0):0;if(delta)window.scrollBy(0,delta);this.updateRectangle();this.frame=requestAnimationFrame(()=>this.tick())}
  end(){this.drag=null;cancelAnimationFrame(this.frame);if(this.marquee)this.marquee.hidden=true}
- render(models){this.end();this.list.classList.remove('empty');this.list.replaceChildren();this.clear();for(const model of models){const card=document.createElement('div');card.className='model-item';card.dataset.model=model;card.tabIndex=0;card.setAttribute('role','option');card.setAttribute('aria-selected','false');const label=document.createElement('code');label.textContent=model;const result=document.createElement('small');result.className='speed-result';card.append(label,result);this.list.append(card)}this.list.setAttribute('role','listbox');this.list.setAttribute('aria-multiselectable','true')}
+ render(models){this.end();this.list.classList.remove('empty');this.list.replaceChildren();this.clear();for(const model of new Set(models)){const card=document.createElement('div');card.className='model-item';card.dataset.model=model;card.tabIndex=0;card.setAttribute('role','option');card.setAttribute('aria-selected','false');const label=document.createElement('code');label.textContent=model;const result=document.createElement('small');result.className='speed-result';card.append(label,result);this.list.append(card)}this.list.setAttribute('role','listbox');this.list.setAttribute('aria-multiselectable','true')}
  async run(){
   if(this.running){this.cancelled=true;this.button.disabled=true;await this.api['cancel-speed-test']();return}
   const models=[...this.selected];if(!models.length){this.notice('请先选择模型');return}
   this.running=true;this.cancelled=false;this.button.textContent='停止测试';const refresh=document.querySelector('[data-action=models]');refresh.disabled=true;
   let completed=0,failed=0,index=0;
-  const results=new Map(models.map(model=>[model,[...this.list.children].find(c=>c.dataset.model===model).querySelector('.speed-result')]));
+  const cards=new Map();
+  for(const card of this.list.children){const model=card.dataset.model;if(this.selected.has(model)&&!cards.has(model))cards.set(model,card)}
+  const results=new Map(models.map(model=>[model,cards.get(model).querySelector('.speed-result')]));
   for(const result of results.values())result.textContent='等待测试…';
   const worker=async()=>{
    while(!this.cancelled&&index<models.length){

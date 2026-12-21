@@ -19,6 +19,7 @@ export class ProxyManager extends EventEmitter {
   }
   async launch() {
     this.lastError=null; this.changed('starting');
+    const until=performance.now()+this.readyTimeout;
     const child=spawn(this.entryPath,this.entryArgs,{
       cwd:this.cwd,env:{...process.env,...this.env},windowsHide:true,stdio:['ignore','pipe','pipe'],
     });
@@ -30,7 +31,8 @@ export class ProxyManager extends EventEmitter {
     child.stderr?.on('data',d=>stderr.write(d));
     child.stderr?.once('end',()=>stderr.end());
     child.once('exit',(code)=>{
-      if(this.child===child) this.child=null;
+      if(this.child!==child)return;
+      this.child=null;
       if(this.state!=='stopping') {
         this.lastError='代理进程已退出（'+code+'），请检查端口是否占用';
         this.changed('error');
@@ -38,16 +40,27 @@ export class ProxyManager extends EventEmitter {
     });
     try {
       await once(child,'spawn');
-      const until=Date.now()+this.readyTimeout;
-      while(Date.now()<until) {
-        await delay(100);
-        if(!this.child || child.exitCode!==null) throw new Error(this.lastError||'代理启动失败');
-        if(await this.healthCheck()) { this.changed('running'); return this.status(); }
+      while(performance.now()<until) {
+        await delay(Math.min(100,Math.ceil(until-performance.now())));
+        if(this.child!==child)throw new Error(this.lastError||'代理启动已取消');
+        const remaining=until-performance.now();
+        if(remaining<=0)break;
+        let timer,healthy;
+        try {
+          healthy=await Promise.race([this.healthCheck(),new Promise((resolve,reject)=>{
+            timer=setTimeout(()=>reject(new Error('代理启动超时')),Math.ceil(remaining));
+          })]);
+        } finally { clearTimeout(timer); }
+        if(this.child!==child)throw new Error(this.lastError||'代理启动已取消');
+        if(performance.now()>=until)break;
+        if(healthy) { this.changed('running'); return this.status(); }
       }
       throw new Error('代理启动超时');
     } catch(error) {
-      await this.stop();
-      this.lastError=error.message; this.changed('error');
+      if(this.child===child){
+        await this.stop();
+        this.lastError=error.message; this.changed('error');
+      }
       throw error;
     }
   }

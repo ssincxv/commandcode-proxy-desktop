@@ -11,26 +11,59 @@ export function redact(text) {
 export class Service {
   constructor({store,userData,entry,executable}) {
     Object.assign(this,{store,userData,entry,executable});
-    this.speedControllers=new Set();this.logs=[]; this.manager=null; this.queue=Promise.resolve();
+    this.speedControllers=new Set();this.logs=[];this.logRevision=0;this.manager=null;this.queue=Promise.resolve();
   }
-  snapshot() { const status=this.manager?.status()??{state:'stopped'};if(status.error)status.error=chineseError(status.error);return {status,logs:this.logs}; }
+  snapshot(knownLogRevision) {
+    const status=this.manager?.status()??{state:'stopped'};
+    if(status.error)status.error=chineseError(status.error);
+    const snapshot={status,logRevision:this.logRevision};
+    if(knownLogRevision!==this.logRevision)snapshot.logs=this.logs;
+    return snapshot;
+  }
   log(entry) {
     const line={...entry,message:(entry.level==='error'?chineseError(entry.message):redact(entry.message)).slice(0,4000),time:new Date().toLocaleTimeString()};
     this.logs.push(line); if(this.logs.length>300)this.logs.shift();
+    this.logRevision++;
   }
-  run(action) {
-    const next=this.queue.then(()=>this[action]());
+  run(action,...args) {
+    const next=this.queue.then(()=>this[action](...args));
     this.queue=next.catch(()=>{});
     return next;
   }
-  async start() {
-    if(this.manager?.status().state==='running')return this.snapshot();
-    const config=this.store.raw();
+  async saveSettings(patch,onSaved=()=>{}) {
+    const candidate=this.store.preview(patch);
+    const previous=this.store.raw();
+    const running=this.manager?.state==='running';
+    if(running && candidate.port!==previous.port)await this.checkPort(candidate.port);
+    let saved=false;
+    try {
+      if(running)await this.restart(candidate);
+      const config=await this.store.update(patch);
+      saved=true;
+      await onSaved(config);
+      return config;
+    } catch(error) {
+      const failures=[error];
+      if(saved){
+        try {await this.store.update(previous);} catch(rollback){failures.push(rollback);}
+      }
+      if(running){
+        try {await this.restart(previous);} catch(rollback){failures.push(rollback);}
+      }
+      if(failures.length>1)throw new AggregateError(failures,'设置应用失败，恢复旧配置或服务失败，请检查运行日志。');
+      throw error;
+    }
+  }
+  async checkPort(port) {
     await new Promise((resolve,reject)=>{
       const probe=net.createServer();
-      probe.once('error',()=>reject(new Error('端口 '+config.port+' 已被占用。请停止旧代理或更换端口。')));
-      probe.listen(config.port,'127.0.0.1',()=>probe.close(resolve));
+      probe.once('error',()=>reject(new Error('端口 '+port+' 已被占用。请停止旧代理或更换端口。')));
+      probe.listen(port,'127.0.0.1',()=>probe.close(resolve));
     });
+  }
+  async start(config=this.store.raw()) {
+    if(this.manager?.status().state==='running')return this.snapshot();
+    await this.checkPort(config.port);
     const runtime=path.join(this.userData,'runtime');
     await mkdir(runtime,{recursive:true});
     await copyFile(this.entry,path.join(runtime,'proxy.mjs'));
@@ -40,17 +73,27 @@ export class Service {
     this.manager=new ProxyManager({
       entryPath:this.executable,entryArgs:[path.join(runtime,'proxy.mjs')],cwd:runtime,
       env:{ELECTRON_RUN_AS_NODE:'1',PORT:String(config.port),HOST:'127.0.0.1',CC_API_BASE:config.apiBase,CC_MAX_BODY_MB:'16',CC_MAX_INFLIGHT:'8',CC_SUPPRESS_VERSION_DRIFT_WARNING:'1'},
-      healthCheck:()=>this.health(),
+      healthCheck:()=>this.probe(config.port,this.manager.child?.pid),
     });
     this.manager.on('log',entry=>this.log(entry));
     await this.manager.start();
     return this.snapshot();
   }
   async stop() { this.cancelSpeedTest(); await this.manager?.stop(); return this.snapshot(); }
-  async restart() { await this.stop(); return this.start(); }
+  async restart(config) { await this.stop(); return this.start(config); }
   async health() {
-    try {const r=await fetch('http://127.0.0.1:'+this.store.raw().port+'/health',{signal:AbortSignal.timeout(1500)});return r.ok;}
-    catch{return false;}
+    const manager=this.manager;
+    if(manager?.state!=='running')return false;
+    const healthy=await this.probe(this.store.raw().port,manager.child?.pid);
+    return healthy && this.manager===manager && manager.state==='running';
+  }
+  async probe(port,pid) {
+    if(!pid)return false;
+    try {
+      const response=await fetch('http://127.0.0.1:'+port+'/health',{signal:AbortSignal.timeout(1500),redirect:'error'});
+      const body=await response.text();
+      return response.ok && response.headers.get('x-proxy-pid')===String(pid) && body==='OK';
+    } catch{return false;}
   }
   async request(route,body) {
     const config=this.store.raw();
@@ -65,8 +108,13 @@ export class Service {
       if(error.name==='TimeoutError')throw new Error('连接测试超时，请稍后重试或更换模型');
       throw new Error('本地代理连接中断，请检查运行日志并重启代理');
     }
-    const data=await r.json();
-    if(!r.ok)throw new Error(redact(data.error?.message||('HTTP '+r.status)));
+    let data;
+    try {data=await r.json();}
+    catch(error){if(r.ok || !(error instanceof SyntaxError))throw error;}
+    if(!r.ok){
+      const message=data?.error?.message;
+      throw new Error(redact('HTTP '+r.status+(typeof message==='string' && message?': '+message:'')));
+    }
     return data;
   }
   async speedTest(model) {

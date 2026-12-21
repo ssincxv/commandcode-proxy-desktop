@@ -28,6 +28,7 @@
   </div>
   <h3 class="section-label">连接测试</h3>
   <div class="integration"><span class="integration-symbol ui-icon icon-connection" aria-hidden="true"></span><div class="actions"><button class="primary" data-action="test">测试连接</button><button data-action="copy-key">复制 API Key</button></div></div>
+  <div class="actions version-actions"><span id="current-version" class="value"></span><button id="check-update" aria-haspopup="dialog">检查更新</button><button data-action="releases" aria-label="打开 GitHub 发布页" title="GitHub 发布页"><svg width="20" height="20" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0a8 8 0 0 0-2.53 15.59c.4 .07 .55 -.17 .55 -.38v-1.49c-2.23 .48 -2.7 -.95 -2.7 -.95 -.36 -.92 -.89 -1.17 -.89 -1.17 -.73 -.5 .05 -.49 .05 -.49 .8 .06 1.22 .82 1.22 .82 .71 1.22 1.87 .87 2.33 .66 .07 -.52 .28 -.87 .51 -1.07 -1.78 -.2 -3.65 -.89 -3.65 -3.95 0 -.87 .31 -1.59 .82 -2.15 -.08 -.2 -.36 -1.02 .08 -2.12 0 0 .67 -.21 2.2 .82a7.65 7.65 0 0 1 4 0c1.53 -1.03 2.2 -.82 2.2 -.82 .44 1.1 .16 1.92 .08 2.12 .51 .56 .82 1.28 .82 2.15 0 3.08 -1.87 3.75 -3.66 3.95 .29 .25 .54 .73 .54 1.48v2.21c0 .21 .15 .46 .55 .38A8 8 0 0 0 8 0Z"/></svg></button></div>
 
  </section>
  <section data-view="settings" hidden><div class="eyebrow">PREFERENCES</div><h1>代理设置</h1>
@@ -48,11 +49,17 @@
  <section data-view="models" hidden><div class="eyebrow">MODEL LIBRARY</div><h1>模型目录</h1><div class="actions"><button class="primary" data-action="models">刷新模型</button><button id="speed-test" type="button">速度测试</button><span id="model-selection-count"></span></div><div id="model-list" class="model-grid empty">点击刷新模型</div><div id="model-notice" class="page-notice" role="status" aria-live="polite" hidden></div></section>
  <section data-view="logs" hidden><div class="eyebrow">ACTIVITY</div><h1>运行日志</h1><div class="actions"><div class="log-filter-control"><button id="log-filter" type="button" value="all" aria-label="日志级别：全部" aria-haspopup="listbox" aria-expanded="false" aria-controls="log-filter-menu"><span>全部</span></button><div id="log-filter-menu" class="log-filter-menu" role="listbox" aria-label="日志级别" hidden><button type="button" role="option" data-value="all" aria-selected="true">全部</button><button type="button" role="option" data-value="error" aria-selected="false">错误</button><button type="button" role="option" data-value="warn" aria-selected="false">警告</button></div></div></div><pre id="logs">暂无日志</pre></section>
  <section data-view="diagnostics" hidden><div class="eyebrow">SUPPORT</div><h1>诊断与帮助</h1><div class="group">
- <div class="row"><div><strong>本地健康检查</strong><small>检查服务是否响应，不消耗模型额度</small></div><button data-action="health">检查</button></div>
+ <div class="row"><div><strong>本地健康检查</strong><small>检查服务是否响应，不消耗模型额度</small></div><span id="health-result" class="value" role="status"></span><button data-action="health">检查</button></div>
  <div class="row"><div><strong>连接测试</strong><small>验证代理、上游密钥和模型响应</small></div><button data-action="test">测试</button></div>
  <div class="row"><div><strong>重启代理</strong><small>仅管理此应用启动的进程</small></div><button data-action="restart">重启</button></div>
  <div class="row"><strong>配置目录</strong><button data-action="folder">打开目录</button></div>
  <div class="row"><strong>原项目与文档</strong><button data-action="docs">查看 GitHub</button></div></div></section>
  <div id="notice" role="status" aria-live="polite" hidden></div>
  </div>
-</main><script type="module" src="app.mjs"></script></body></html>
+</main>
+<dialog id="update-dialog" aria-labelledby="update-title">
+ <header><h2 id="update-title">检查更新</h2><span id="update-current"></span></header>
+ <div class="update-content"><p id="update-status" role="status"></p><div id="update-notes" hidden></div></div>
+ <footer><button id="update-close" autofocus>关闭</button><button id="update-install" class="primary" hidden>立即更新</button></footer>
+</dialog>
+<script type="module" src="app.mjs"></script></body></html>

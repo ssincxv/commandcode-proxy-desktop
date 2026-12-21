@@ -17,8 +17,12 @@ export class LogView {
     return false;
   }
   render(logs,level,force=false) {
-    this.pending=logs.filter(x=>level==='all'||x.level===level)
-      .map(x=>x.time+'  '+x.message).join('\n')||'暂无日志';
+    if(this.logs!==logs || this.level!==level){
+      this.logs=logs;this.level=level;
+      this.committed=false;
+      this.pending=logs.filter(x=>level==='all'||x.level===level)
+        .map(x=>x.time+'  '+x.message).join('\n')||'暂无日志';
+    }
     if(force){this.dragging=false;this.commit();}
     else this.flush();
   }
@@ -27,6 +31,8 @@ export class LogView {
     this.commit();
   }
   commit() {
+    if(this.committed)return;
+    this.committed=true;
     if(this.node.textContent===this.pending)return;
     const top=this.node.scrollTop;
     this.node.textContent=this.pending;

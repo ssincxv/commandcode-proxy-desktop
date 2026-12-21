@@ -1,10 +1,11 @@
 import { chineseError } from '../renderer/errors.mjs';
-import { app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, clipboard, shell, dialog } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, clipboard, shell, dialog, net } from 'electron';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { readFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { ConfigStore } from './config-store.mjs';
 import { Service, redact } from './service.mjs';
+import { checkUpdate, downloadUpdate, releasesUrl } from './updates.mjs';
 
 const here=path.dirname(fileURLToPath(import.meta.url));
 const root=path.resolve(here,'../..');
@@ -29,14 +30,11 @@ async function boot() {
  service=new Service({store,userData:app.getPath('userData'),
    entry:app.isPackaged?path.join(process.resourcesPath,'proxy/proxy.mjs'):path.join(root,'proxy.mjs'),
    executable:process.execPath});
- handle('state',()=>({...service.snapshot(),config:store.publicData(),version:app.getVersion()}));
+ handle('state',knownLogRevision=>({...service.snapshot(knownLogRevision),config:store.publicData(),version:app.getVersion()}));
  handle('reveal-key',()=>store.raw().apiKey);
- handle('save',async patch=>{
-   const config=await store.update(patch);
+ handle('save',patch=>service.run('saveSettings',patch,config=>{
    if(app.isPackaged&&!process.env.CC_DESKTOP_TEST_DATA)app.setLoginItemSettings({openAtLogin:config.launchAtLogin,args:['--hidden']});
-   if(service.manager?.state==='running')await service.run('restart');
-   return config;
- });
+ }));
  handle('start',()=>service.run('start'));handle('stop',()=>service.run('stop'));
  handle('restart',()=>service.run('restart'));handle('models',()=>service.models());
  handle('speed-test',model=>service.speedTest(model));handle('cancel-speed-test',()=>service.cancelSpeedTest());
@@ -51,11 +49,32 @@ async function boot() {
    const patch={};
    for(const key of ['port','apiBase','projectSlug','logLevel','useProviderModels','emptySystemPlaceholder','apiKey'])
      if(key in source)patch[key]=source[key];
-   await store.update(patch);
-   if(service.manager?.state==='running')await service.run('restart');
-   return store.publicData();
+   return service.run('saveSettings',patch);
  });
  handle('docs',()=>shell.openExternal('https://github.com/MAXeaglet/commandcode-proxy'));
+ handle('releases',()=>shell.openExternal(releasesUrl));
+ let pendingUpdate=null,updateSequence=0;
+ handle('check-update',async()=>{
+   pendingUpdate=null;
+   const sequence=++updateSequence;
+   const result=await checkUpdate(app.getVersion(),net.fetch);
+   if(sequence!==updateSequence)return null;
+   pendingUpdate=result;
+   return pendingUpdate?{version:pendingUpdate.version,notes:pendingUpdate.notes}:null;
+ });
+ handle('install-update',async()=>{
+   const update=pendingUpdate;
+   pendingUpdate=null;
+   if(!update)throw new Error('请重新检查更新。');
+   if(!app.isPackaged)throw new Error('请在安装版中执行更新。');
+   const sourceFolder=path.join(path.dirname(process.execPath),'.upstream-reference');
+   const hasSource=await access(sourceFolder).then(()=>true,error=>{if(error.code==='ENOENT')return false;throw error;});
+   if(hasSource)throw new Error('安装目录包含项目源码，覆盖安装可能删除源码。请先将源码移出安装目录，再执行更新。');
+   const installer=await downloadUpdate(update,app.getPath('userData'),net.fetch);
+   const error=await shell.openPath(installer);
+   if(error)throw new Error('无法启动更新安装器。');
+   setImmediate(()=>app.quit());
+ });
  handle('folder',()=>shell.openPath(app.getPath('userData')));
  Menu.setApplicationMenu(null);
  win=new BrowserWindow({width:1120,height:780,minWidth:860,minHeight:640,title:'CommandCode Proxy',

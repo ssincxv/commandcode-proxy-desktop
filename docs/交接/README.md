@@ -54,6 +54,10 @@ npm run desktop
 
 需要真实上游联调时，在**当前终端会话**提供 `CC_SMOKE_API_KEY`，再运行 `node desktop/smoke.mjs --live`。该模式会发送真实请求、可能消耗额度；不要把密钥写进命令历史、仓库、CI 或对话。一般改界面不需要运行真实上游测试。
 
+### 应用内检查更新
+
+概览页检查项目在 GitHub 上的最新正式版。发布标签须为 `v主版本.次版本.修订号` 或同格式的不带 `v` 标签。发布须附带与版本对应的 `CommandCode-Proxy-Setup-<版本>.exe`，并由 GitHub Releases API 提供 SHA-256 摘要。确认更新后，应用校验安装包大小和摘要，再打开安装向导。安装目录包含 `.upstream-reference` 时，应用阻止启动覆盖安装，避免旧卸载程序清理源码。
+
 ### 重新打包
 
 ```powershell

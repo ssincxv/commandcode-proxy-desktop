@@ -22,6 +22,7 @@ export function renderSnapshot({status,config,logs,version},forceLogs=false) {
  document.getElementById('upstream').textContent=new URL(config.apiBase).host;
  document.getElementById('current-model').textContent=config.model;
  document.getElementById('version').textContent='Desktop '+version+' · Windows';
+ document.getElementById('current-version').textContent='当前版本 v'+version;
  const level=document.getElementById('log-filter').value;
  logView.render(logs,level,forceLogs);
 }

@@ -14,7 +14,10 @@ export async function measureSpeed({port,apiKey,model,signal,fetchImpl=fetch}) {
   const choice=data.choices?.[0],delta=choice?.delta;
   if(delta?.content||delta?.reasoning_content)first??=performance.now();
   if(delta?.content)firstText??=performance.now();
-  if(choice?.finish_reason)finish=true;
+  if(choice?.finish_reason){
+   if(finish || done || !['stop','length','tool_calls','function_call','content_filter'].includes(choice.finish_reason))throw new Error('上游响应不完整，无法测速');
+   finish=true;
+  }
   if(Number.isFinite(data.usage?.completion_tokens)&&data.usage.completion_tokens>0)tokens=data.usage.completion_tokens;
  };
  const reader=response.body.getReader(),decoder=new TextDecoder();

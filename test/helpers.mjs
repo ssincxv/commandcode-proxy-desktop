@@ -54,6 +54,8 @@ export async function closeServer(server, timeoutMs = 3000) {
 }
 
 /** 启动一个 mock 上游。ndjson 为要回给代理的 CC NDJSON 行数组。 */
+const isGeneration = request => request.method === 'POST' && ['/alpha/generate', '/v1/generate'].includes(request.url);
+
 export async function startMockUpstream(opts = {}) {
   const port = await allocPort();
   const seen = [];
@@ -65,6 +67,11 @@ export async function startMockUpstream(opts = {}) {
       seen.push({ url: req.url, method: req.method, headers: req.headers, raw });
       if (opts.onRequest) await opts.onRequest(req, res, seen[seen.length - 1]);
       if (res.writableEnded) return;
+      if (!isGeneration(req)) {
+        res.writeHead(['/v1/fingerprint/record', '/v1/lifecycle-events'].includes(req.url) ? 204 : 404);
+        res.end();
+        return;
+      }
       const status = opts.status ?? 200;
       if (status !== 200) {
         res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -84,22 +91,22 @@ export async function startMockUpstream(opts = {}) {
   });
   await new Promise(r => server.listen(port, '127.0.0.1', r));
   return { port, seen, close: () => closeServer(server),
-    // 最后一次 /alpha/generate 的请求体（wire 层断言的主要入口）
+    // 最后一次生成 的请求体（wire 层断言的主要入口）
     lastGenerate: () => {
-      const g = seen.filter(s => s.url === '/alpha/generate').pop();
+      const g = seen.filter(isGeneration).pop();
       return g ? { raw: g.raw, body: JSON.parse(g.raw), headers: g.headers } : null;
     },
-    generateCount: () => seen.filter(s => s.url === '/alpha/generate').length };
+    generateCount: () => seen.filter(isGeneration).length };
 }
 
 /** 在临时 cwd 中启动代理（复刻真实部署：proxy.mjs 与 config.json 同目录）。 */
-export async function startProxy({ upstreamPort, env = {}, cwd } = {}) {
+export async function startProxy({ upstreamPort, env = {}, cwd, entry = process.env.CC_TEST_PROXY_ENTRY || join(REPO, 'proxy.mjs') } = {}) {
   const port = await allocPort();
   const logs = [];
   // 自建的临时工作目录用完必须删；调用方传了 cwd 则由调用方负责。
   const ownWorkdir = cwd === undefined;
   const workdir = cwd ?? mkdtempSync(join(tmpdir(), 'ccp-test-'));
-  copyFileSync(join(REPO, 'proxy.mjs'), join(workdir, 'proxy.mjs'));
+  copyFileSync(entry, join(workdir, 'proxy.mjs'));
   if (!existsSync(join(workdir, 'config.json'))) {
     copyFileSync(join(REPO, 'config.example.json'), join(workdir, 'config.json'));
   }
@@ -108,6 +115,7 @@ export async function startProxy({ upstreamPort, env = {}, cwd } = {}) {
     env: { ...process.env, PORT: String(port), HOST: '127.0.0.1',
       CC_API_BASE: 'http://127.0.0.1:' + upstreamPort,
       CC_USE_PROVIDER_MODELS: 'false',   // 不访问 /provider/v1/models
+      CC_VERSION_REFRESH_MS: '0', CC_UPSTREAM_RETRY_MAX: '0',
       ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -147,6 +155,6 @@ export async function startProxy({ upstreamPort, env = {}, cwd } = {}) {
 /** 一次性搭好 mock 上游 + 代理。 */
 export async function setup(opts = {}) {
   const mock = await startMockUpstream(opts);
-  const proxy = await startProxy({ upstreamPort: mock.port, env: opts.env, cwd: opts.cwd });
+  const proxy = await startProxy({ upstreamPort: mock.port, env: opts.env, cwd: opts.cwd, entry: opts.entry });
   return { mock, proxy, async close() { await proxy.kill(); await mock.close(); } };
 }

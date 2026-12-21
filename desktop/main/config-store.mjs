@@ -15,7 +15,8 @@ function validate(data) {
   const url = new URL(data.apiBase);
   if (url.protocol !== 'https:' || url.username || url.password) throw new Error('上游须为 HTTPS 地址');
   if (!['info','debug','warn','error'].includes(data.logLevel)) throw new Error('日志级别无效');
-  if (data.apiKey && !/^user_[a-zA-Z0-9_-]+$/.test(data.apiKey)) throw new Error('API Key 须以 user_ 开头');
+  if (typeof data.apiKey !== 'string' || (data.apiKey && !/^user_[a-zA-Z0-9_-]+$/.test(data.apiKey)))
+    throw new Error('API Key 必须为字符串，非空时须以 user_ 开头');
   for (const key of ['autoStart','launchAtLogin','closeToTray','useProviderModels','emptySystemPlaceholder'])
     if (typeof data[key] !== 'boolean') throw new Error(key + ' 必须为布尔值');
   if (typeof data.model !== 'string' || !data.model.trim()) throw new Error('请输入模型 ID');
@@ -25,6 +26,7 @@ export class ConfigStore {
   constructor({ userDataPath }) {
     this.filePath = path.join(userDataPath,'config.json');
     this.data = { ...defaults };
+    this.pendingWrite = Promise.resolve();
   }
   async load() {
     await mkdir(path.dirname(this.filePath), {recursive:true});
@@ -38,12 +40,21 @@ export class ConfigStore {
     return {...rest, hasApiKey: Boolean(apiKey)};
   }
   raw() { return {...this.data}; }
-  async update(patch) {
+  update(patch) {
+    const write = this.pendingWrite.then(() => this.save(patch));
+    this.pendingWrite = write.catch(() => {});
+    return write;
+  }
+  preview(patch) {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('无效配置');
     for (const key of Object.keys(patch))
-      if (!(key in defaults)) throw new Error('未知配置项：' + key);
+      if (!Object.hasOwn(defaults, key)) throw new Error('未知配置项：' + key);
     const next = {...this.data, ...patch};
     validate(next);
+    return next;
+  }
+  async save(patch) {
+    const next = this.preview(patch);
     await writeFile(this.filePath+'.tmp', JSON.stringify(next,null,2), 'utf8');
     await rename(this.filePath+'.tmp', this.filePath);
     this.data = next;

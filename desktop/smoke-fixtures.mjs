@@ -4,7 +4,7 @@ export function installModelFixtures({ipcMain}) {
   const pending=new Set();
   for(const channel of ['models','speed-test','cancel-speed-test'])ipcMain.removeHandler(channel);
   ipcMain.handle('models',()=>[
-    'deepseek/deepseek-v4-flash',
+    'deepseek/deepseek-v4-flash','deepseek/deepseek-v4-flash','fixture/model-01',
     ...Array.from({length:39},(_,i)=>`fixture/model-${String(i+1).padStart(2,'0')}`),
   ]);
   ipcMain.handle('speed-test',(_event,model)=>new Promise((resolve,reject)=>{
